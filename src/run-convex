@@ -1,0 +1,872 @@
+#!/usr/bin/env perl
+#
+# Author: petr.danecek@sanger
+#
+# CoNVex
+#   git clone git@github.com:HurlesGroupSanger/CoNVex.git
+#   https://ftp.sanger.ac.uk//pub/users/pv1/CoNVex/Docs/CoNVex_Pipeline_Doc_R.pdf
+#   https://confluence.sanger.ac.uk/display/ddd/Run+CoNVex+Pipeline
+#   dGTm_Howto.pdf
+#
+
+use strict;
+use warnings;
+use Carp;
+
+my $runner = myRunner->new();
+$runner->run();
+
+exit;
+
+#--------------------------------
+
+package myRunner;
+use FindBin;
+use lib $FindBin::RealBin;
+use base qw(CNVRunner);
+use strict;
+use warnings;
+use POSIX ();
+
+sub new
+{
+    my ($class,@args) = @_;
+    my $self = $class->SUPER::new(@args);
+
+    $$self{verbose}     = 1;
+    $$self{java}        = 'java';
+    $$self{convex}      = $ENV{CONVEX_DIR} || '/path/to/convex-git-clone';
+    $$self{rscript}     = 'Rscript';
+    $$self{samtools}    = 'samtools';
+    $$self{fa_ref}      = 'ref.fa';
+    $$self{baits}       = 'baits.txt';
+    $$self{centromeres} = 'gaps.txt.gz';
+    $$self{nR2_samples} = 25;
+    $$self{corr_blocks} = 10;
+    $$self{swa}         = undef;
+    $$self{swa_args}    = '-b 0';
+    $$self{iget}        = undef;
+    $$self{stage_dir}   = undef;
+    $$self{depth_dir}   = undef;
+    $$self{_sampleconf} = q[
+
+        # Path to the convex repository cloned as
+        #   git clone git@github.com:HurlesGroupSanger/CoNVex.git
+        convex   => ']. $$self{convex} .q[',
+        java     => ']. $$self{java} .q[',
+        rscript  => ']. $$self{rscript} .q[',
+        samtools => ']. $$self{samtools} .q[',
+
+        # If defined, fetch alignments from iRODS when not found locally. The alignments are
+        # fetched into stage_dir, variables are expanded on the compute node. If not set, $TMPDIR is
+        # used or, if $TMPDIR is not set either, the output directory
+        iget      => undef,
+        stage_dir => undef,
+
+        # Output directory of run-cnv-depth with pre-computed depth profiles, can be also
+        # given via the -d command line option. Missing profiles are computed by this pipeline.
+        depth_dir => undef,
+
+        # Reference sequence
+        fa_ref   => ']. $$self{fa_ref} .q[',
+
+        # Bait regions
+        baits    => ']. $$self{baits} .q[',
+
+        # Bait regions annotated with dG and Tm values or UNAFold melt.pl script to compute them
+        features  => undef,
+        unafold   => undef,
+        probe_len => undef,
+
+        # Centromeres, e.g. download https://hgdownload.soe.ucsc.edu/goldenPath/hg38/database/gap.txt.gz
+        # See also https://genome.ucsc.edu/cgi-bin/hgTables?db=hg38&hgta_group=map&hgta_track=gap&hgta_table=gap&hgta_doSchema=describe+table+schema
+        centromeres => ']. $$self{centromeres} .q[',
+
+        # Use this many top correlated samples to determine median expected depth
+        nR2_samples => ]. $$self{nR2_samples} .q[,
+
+        # Depth correlations between all samples are calculated in this many parallel jobs. Each
+        # job reads all depth profiles, fewer jobs means less IO but longer running time
+        corr_blocks => ]. $$self{corr_blocks} .q[,
+
+        # The Smith-Waterman CNV caller, built by running `make` in convex/exec, and its options.
+        # With "-b 0" the gains and losses are measured from zero, i.e. from the depth of the
+        # reference samples, so that also whole-chromosome aneuploidies are called. Use "-o"
+        # to reproduce the original swarray 0.2 logic. See the header of convex/exec/swa.c
+        swa      => undef,
+        swa_args => ']. $$self{swa_args} .q[',
+
+        # Uncomment if default farm limits are exceeded
+
+    ]."\n";
+
+    $$self{usage} .=
+        "About: Run the CoNVex pipeline\n" .
+        "Usage: run-convex\n" .
+        "Options:\n" .
+        "   -b, --bam-sample-sex <file> File with the list of bam\\tsample\\tsex\n" .
+        "   -d, --depth-dir <dir>       Pre-computed depth profiles, the output directory of run-cnv-depth\n" .
+        "   -o, --outdir <dir>          Output directory\n" .
+        "   -r, --bait-regions <file>   BED file with bait regions\n" .
+        "\n";
+
+    return $self;
+}
+
+sub parse_args
+{
+    my ($self) = @_;
+    while (defined(my $arg=shift(@ARGV)))
+    {
+        if ( $arg eq '-b' or $arg eq '--bam-sample-sex' ) { $$self{bam_sample_sex}=shift(@ARGV); next; }
+        if ( $arg eq '-d' or $arg eq '--depth-dir' ) { $$self{depth_dir}=shift(@ARGV); next; }
+        if ( $arg eq '-r' or $arg eq '--bait-regions' ) { $$self{baits}=shift(@ARGV); next; }
+        if ( $arg eq '-o' or $arg eq '--outdir' ) { $$self{outdir}=shift(@ARGV); next; }
+        $self->throw();
+    }
+    if ( !exists($$self{outdir}) ) { $self->throw("Expected the -o option."); }
+    if ( !exists($$self{bam_sample_sex}) ) { $self->throw("Expected the -b option."); }
+    if ( !exists($$self{baits}) ) { $self->throw("Expected the -r option."); }
+
+    if ( !defined $$self{swa} ) { $$self{swa} = "$$self{convex}/exec/swa"; }
+    if ( !-x $$self{swa} ) { $self->throw("The swa executable not found, run `make` in $$self{convex}/exec: $$self{swa}\n"); }
+
+    my @jar = glob("$$self{convex}/inst/java/lib/*.jar");
+    if ( !@jar ) { $self->throw("No CoNVex jar files found: $$self{convex}/java/lib/*.jar\n"); }
+    if ( exists($ENV{CLASSPATH}) ) { $ENV{CLASSPATH} .= ':'; }
+    $ENV{CLASSPATH} .= join(':',@jar);
+
+    # baits regions are required not to have the `chr` prefix
+    $$self{regions} = "$$self{outdir}/regions.txt";
+
+    # the same with the chr naming of the reference, used to calculate the depth profiles
+    $$self{regions_bed} = "$$self{outdir}/regions.bed";
+}
+
+sub main
+{
+    my ($self) = @_;
+    $self->parse_args();
+    $self->save_config("config.txt");
+
+    my $jobs = $self->read_jobs();
+
+    # Create a local version of baits, make sure they're without the 'chr' prefix, that's what convex requires
+    my $cmd =
+        qq[zless $$self{baits} | sed 's,^chr,,i' > $$self{regions}.part && ] .
+        qq[mv $$self{regions}.part $$self{regions}];
+    $self->spawn('run_cmd',$$self{regions},$cmd);
+    $self->wait;
+
+    # convention used by the fasta reference: chr1 vs 1
+    my $chr_prefix = '';
+    my $fst_line = (`head $$self{fa_ref}`)[0];
+    if ( $fst_line=~/^>(chr)/i ) { $chr_prefix = $1; }
+    $cmd =
+        qq[cat $$self{regions} | sed 's,^,$chr_prefix,' > $$self{regions_bed}.part && ] .
+        qq[mv $$self{regions_bed}.part $$self{regions_bed}];
+    $self->spawn('run_cmd',$$self{regions_bed},$cmd);
+    $self->wait;
+
+    # Calls UNAFold if 'features' key is not defined
+    $self->generate_features("$$self{outdir}/features.txt");
+
+    if ( $self->init_depth_dir('convex',$$self{regions},'regions.txt') )
+    {
+        for my $job (@$jobs)
+        {
+            $self->link_depth($$job{depth},"depth/$$job{bname}.depth.gz",$job);
+        }
+    }
+
+    # Generate depth profiles
+    for my $job (@$jobs)
+    {
+        $self->spawn('aln_depth_profile',$$job{depth},$job);
+    }
+    $self->wait;
+
+    $$self{depth_files} = "$$self{outdir}/depth.txt";
+    if ( !$self->is_finished($$self{depth_files}) )
+    {
+        open(my $fh,'>',"$$self{depth_files}.part") or $self->throw("$$self{depth_files}.part: $!");
+        for my $job (@$jobs)
+        {
+            print $fh join("\t",$$job{depth},$$job{bname},$$job{sex})."\n";
+        }
+        close($fh) or $self->throw("close failed: $$self{depth_files}.part");
+        rename("$$self{depth_files}.part",$$self{depth_files}) or $self->throw("rename $$self{depth_files}.part $$self{depth_files}: $!");
+    }
+
+    # Depth correlations between all samples. Each job reads all depth profiles once and
+    # calculates correlations for a block of samples
+    my $nblocks = $$self{corr_blocks} < @$jobs ? $$self{corr_blocks} : scalar @$jobs;
+    my $nsmpl = int((@$jobs + $nblocks - 1) / $nblocks);
+    my %limits = $self->get_limits;
+    $self->set_limits(memory=>$self->correlations_memory($nsmpl));
+    for (my $i=0; $i<@$jobs; $i+=$nsmpl)
+    {
+        my $iend = $i + $nsmpl - 1 < $#$jobs ? $i + $nsmpl - 1 : $#$jobs;
+        # the done file is not enough, outputs of individual samples may have been removed
+        my @todo = grep { !$self->is_finished("$$self{outdir}/correlations/$$jobs[$_]{bname}.txt") } ($i..$iend);
+        if ( !@todo ) { next; }
+        unlink("$$self{outdir}/correlations/block.$i.done");
+        $self->spawn('correlations',"$$self{outdir}/correlations/block.$i.done",[$i..$iend]);
+    }
+    $self->wait;
+    $self->reset_limits(%limits);
+
+    for my $job (@$jobs)
+    {
+        $self->spawn('call_cnvs',$$job{cnvs},$job);
+    }
+    $self->wait;
+
+    $self->spawn('merge_batches',"$$self{outdir}/cnvs.txt.gz",$jobs);
+    $self->wait;
+
+    $self->all_done;
+}
+sub save_config
+{
+    my ($self,$name) = @_;
+    my $src = $$self{_config} ? $$self{_config} : undef;
+    my $dst = "$$self{outdir}/$name";
+    if ( -e $dst && (!defined($src) or (stat($src))[9] <= (stat($dst))[9]) ) { return; }
+    if ( !-d $$self{outdir} ) { $self->cmd("mkdir -p $$self{outdir}"); }
+    open(my $fh,'>',$dst) or $self->throw("$dst: $!");
+    my $about = $$self{_about};
+    $about =~ s/\n/\n# /g;
+    print $fh "# $about";
+    close($fh);
+    if ( defined $src ) { $self->cmd("cat $src >> $dst"); }
+}
+
+sub run_cmd
+{
+    my ($self,$outfile,$cmd) = @_;
+    $self->cmd($cmd);
+}
+
+sub unique_name
+{
+    my ($self,$names,$fname) = @_;
+    if ( !($fname=~m{([^/]+)\.[^\.]+$}) ) { $self->throw("Could not parse: $fname"); }
+    my $name = $1;
+    if ( exists($$names{$name}) ) { $self->throw("improve me: the basenames are not unique: $name\n"); }
+    $$names{$name} = $fname;
+    return $name;
+}
+
+# Returns a list of hashes with the following keys:
+#   - aln       .. full path to the alignment file (from the file provided via -b)
+#   - bname     .. bam file base name
+#   - sample    .. sample name
+#   - sex
+#   - depth     .. outdir/depth/bname.depth.gz
+#   - cnvs      .. outdir/cnvs/bname.cnvs
+#
+sub read_jobs
+{
+    my ($self) = @_;
+    my $bnames = {};
+    my @jobs = ();
+    open(my $fh,'<',$$self{bam_sample_sex}) or $self->throw("$$self{bam_sample_sex}: $!");
+    while (my $line=<$fh>)
+    {
+        chomp($line);
+        my ($aln,$smpl,$sex) = split(/\s+/,$line);
+        if ( !defined($sex) ) { $self->throw("Expected bam\\tsample\\tsex: $line\n"); }
+        my $bname = $self->unique_name($bnames,$aln);
+        push @jobs,
+        {
+            aln     => $aln,
+            bname   => $bname,
+            sample  => $smpl,
+            sex     => $sex,
+            depth   => "$$self{outdir}/depth/$bname.depth.gz",
+            cnvs    => "$$self{outdir}/cnvs/$bname.cnvs",
+        };
+        $$self{bname2sex}{$bname} = $sex;
+        $$self{bam2bname}{$aln} = $bname;
+    }
+    close($fh) or $self->throw("close failed: $$self{bam_sample_sex}");
+    return \@jobs;
+}
+
+# The same output as created by convex's ReadDepth java binary (src/CoNVex/inst/java/src/ReadDepth.java),
+# but taking the regions as BED, i.e. 0-based half-open, and without the need to convert CRAM to BAM.
+#   outputs: chr, start, end, nReads, avgDepth
+# Reads with MAPQ<30 are excluded, the same as in the other callers. Keep in sync with run-cnv-depth.
+sub aln_depth_profile
+{
+    my ($self,$outfile,$job) = @_;
+    my $bam = $self->stage_alignment($outfile,$$job{aln});
+    $self->cmd(qq[$$self{samtools} bedcov -c -Q 30 --reference $$self{fa_ref} $$self{regions_bed} $bam | awk 'BEGIN {OFS="\\t"} {sub(/^[Cc][Hh][Rr]/,"",\$1); if (\$1!~/^[0-9XYMT]+\$/) next; len=\$3-\$2; n+=\$NF; printf "%s\\t%d\\t%d\\t%d\\t%.2f\\n",\$1,\$2,\$3,\$NF,(len>0?\$(NF-1)/len:0)} END {if (!n) {print "No reads found" > "/dev/stderr"; exit 1}}' | gzip -c > $outfile.part]);
+    $self->clean_alignment($bam,$$job{aln});
+    rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
+}
+
+sub convex_exe
+{
+    my ($self,$script,$code) = @_;
+    open(my $fh,'>',$script) or $self->throw("$script: $!");
+    print $fh qq[
+
+        CONVEX_PATH="$$self{convex}/R"
+
+        # include the convex sources used by this pipeline: GAMCorrection and EWScore, which it calls
+        for (nm in c("GAMCorrection.R","EWScore.R"))
+        {
+                source(file.path(CONVEX_PATH,nm));
+        }
+
+        $code
+    \n];
+    close($fh) or $self->throw("close failed: $script");
+    $self->cmd(qq[$$self{rscript} $script]);
+}
+
+# calculate dG and Tm values, see dGTm_Howto.pdf
+#
+#   rowcount    chr start   end GC  dG  Tm
+#   1   1   14367   15164   0.6 -172.766666666667   114.966666666667
+#   2   1   15571   16090   0.65    -157.6  118.1
+#   3   1   16491   18548   0.61    -166.96 115.66
+#   4   1   18699   19270   0.59    -152.55 109.85
+#   ...
+sub generate_features
+{
+    my ($self,$outfile) = @_;
+
+    if ( !defined($$self{features}) ) { $$self{features} = $outfile; }
+    if ( $self->is_finished($$self{features}) ) { return; }
+
+    my $dir = "$$self{outdir}/features.dG-Tm";
+    $self->cmd("mkdir -p $dir");
+
+    my $nseq = (grep {chomp} `zless $$self{baits} | wc -l`)[0];
+    my $cmd =
+        qq[zless $$self{baits} | awk '{printf "%s:%s-%s\\n",\$1,\$2,\$3}' > $dir/regions.txt && ] .
+        qq[samtools faidx -r $dir/regions.txt $$self{fa_ref} > $dir/in.fa && ] .
+        qq[$$self{java} -Xms1000m -Xmx1000m FastaRevComp -fasta_file $dir/in.fa -max_seq $nseq -split_into 100 && ] .
+        qq[touch $dir/in.fa.done];
+    $self->spawn('run_cmd',"$dir/in.fa.done",$cmd);
+    $self->wait;
+
+    # Currently stuck at the unafold download step, see ~/wtxt/logs/sandbox/sw/ChangeLog #1727856318
+    # UNAFold's melt.pl calls hybrid-min, assuming it's in the same directory
+    #
+    # Update: solved, we how now the unafold.sif singularity container
+    #   if ( $$self{unafold}=~m{[^/]+$} ) { $ENV{PATH} = "$`:$ENV{PATH}"; }
+    #
+    # Update: this is now solved, must make available via `module load HGI/common/unafold`
+
+    $self->set_limits(memory=>6_000);
+    my @chunks = glob("$dir/in_rna*.fa");
+    for my $chunk (@chunks)
+    {
+        if ( !($chunk=~/in_rna(\d+)\.fa$/) ) { $self->throw("Could not parse the file name: $chunk"); }
+        my $idx = $1;
+        my $fwdchunk = "in_rna$idx.fa";
+        my $revchunk = "in_revcomp$idx.fa";
+        $cmd =
+            qq[cd $dir] .
+            qq[ && perl $$self{unafold} --NA=RNA --temperature=65 --Ct=0.00001 $fwdchunk $revchunk > out.$idx.txt.part] .
+            qq[ && mv out.$idx.txt.part out.$idx.txt];
+        $self->spawn('run_cmd',"$dir/out.$idx.txt",$cmd);
+    }
+    $self->wait;
+    $self->set_limits(memory=>undef);
+
+    print STDERR "CLASSPATH=".$ENV{CLASSPATH}."\n";
+    my $n = scalar @chunks;
+    $cmd =
+        qq[java Hybridization -unafold_file_prefix $$self{outdir}/features.dG-Tm/out. ] .
+        qq[ -regions_file $$self{regions} -input_fasta_file $$self{outdir}/features.dG-Tm/in.fa -file_count $n -probe_length $$self{probe_len}] .
+        qq[ && touch $$self{outdir}/regions_dGTm.done];
+    $self->spawn('run_cmd',"$$self{outdir}/regions_dGTm.done",$cmd);
+    $self->wait;
+
+    $self->spawn('generate_features_add_gc',$$self{features},"$$self{outdir}/regions_dGTm.txt");
+    $self->wait;
+}
+sub generate_features_add_gc
+{
+    my ($self,$outfile,$infile) = @_;
+
+    # Add row and GC column plus column names
+    #   rowcount    chr start   end GC  dG  Tm
+    #   4   1   18699   19270   0.59    -152.55 109.85
+
+    # convention used by the fasta reference: chr1 vs 1
+    my $chr_prefix = '';
+    my $fst_line = (`head $$self{fa_ref}`)[0];
+    if ( $fst_line=~/^>(chr)/i ) { $chr_prefix = $1; }
+
+    open(my $in,'<',$infile) or $self->throw("$infile: $!");
+    open(my $out,'>',"$outfile.part") or $self->throw("$outfile.part: $!");
+    print $out join("\t",qw(rowcount chr start end GC dG Tm))."\n";
+    my $nline = 0;
+    while (my $line=<$in>)
+    {
+        chomp($line);
+        # 1	68937	70108	-139.3	107.7
+        my ($chr,$beg,$end,$dg,$tm) = split(/\t/,$line);
+        if ( !($chr=~/[0-9X]/) ) { next }
+
+        my @out = $self->cmd(qq[$$self{samtools} faidx $$self{fa_ref} $chr_prefix$chr:$beg-$end],verbose=>0);
+        my ($ngc,$nat) = (0,0);
+        for (my $i=1; $i<@out; $i++)
+        {
+            my $n = length($out[$i]);
+            for (my $j=0; $j<$n; $j++)
+            {
+                my $x = substr($out[$i],$j,1);
+                if ( $x eq 'G' or $x eq 'C' or $x eq 'g' or $x eq 'c' ) { $ngc++; }
+                elsif ( $x eq 'A' or $x eq 'T' or $x eq 'a' or $x eq 't' ) { $nat++; }
+            }
+        }
+        my $gc = ($ngc+$nat) ? sprintf("%.2f",$ngc*1.0/($ngc+$nat)) : 0;
+        print $out join("\t",++$nline,$chr,$beg,$end,$gc,$dg,$tm)."\n";
+    }
+    close($in) or $self->throw("close failed: $infile");
+    close($out) or $self->throw("close failed: $outfile");
+    rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
+}
+
+# The correlations job holds autosomal depths of the samples in its block in memory, estimate the requirements in MB
+sub correlations_memory
+{
+    my ($self,$nsmpl) = @_;     # number of samples in the block
+    my $first = (`cut -f1 $$self{depth_files} | head -1`)[0];
+    chomp($first);
+    my $nrows = (`gunzip -c $first | wc -l`)[0];
+    chomp($nrows);
+    return int(2 * 8 * $nrows * $nsmpl / 1e6) + 2_000;
+}
+
+# Calculate depth correlations of samples $isel (indexes into depth.txt) with all samples, the
+# same as was originally done for each sample separately:
+#   cor(data[data[,1]!="X" & data[,1]!="Y",5]+0.01, d[data[,1]!="X" & data[,1]!="Y",1]+0.01)
+# but with autosomes selected inclusively, so that MT is not included.
+# The output is one file per sample with the columns: depth file, sex, correlation, mean autosomal depth.
+# The mean depth is used for normalization in calc_log2r.
+# Only the depths of the samples in the block are kept in memory, the other samples are read one at a
+# time, so that the memory does not grow with the total number of samples. The correlations are left in
+# R, the vectorized arithmetic would be too slow in perl.
+sub correlations
+{
+    my ($self,$outfile,$isel) = @_;
+    my $dir = "$$self{outdir}/correlations";
+    my $idx = join(',',map { $_+1 } @$isel);
+    my $cmd = qq[
+        depth_files = read.table("$$self{depth_files}", header=FALSE, check.names=FALSE)
+        chrs = scan(pipe(paste("gunzip -c ",depth_files[1,1]," | cut -f1",sep="")), what=character(), quiet=TRUE)
+        auto = grepl("^[0-9]+\$",chrs)
+        read_depth = function(i)
+        {
+            cmd = paste("gunzip -c ",depth_files[i,1]," | cut -f5",sep="")
+            d = scan(pipe(cmd), what=numeric(), quiet=TRUE)
+            if ( length(d)!=length(chrs) ) stop(paste("Different number of regions:",depth_files[1,1],depth_files[i,1]))
+            return(d[auto]+0.01)
+        }
+        isel = c($idx)
+        m = matrix(0, nrow=sum(auto), ncol=length(isel))
+        for (j in 1:length(isel)) m[,j] = read_depth(isel[j])
+        cors = matrix(0, nrow=length(isel), ncol=nrow(depth_files))
+        means = numeric(nrow(depth_files))
+        for (i in 1:nrow(depth_files))
+        {
+            j = match(i,isel)
+            d = if ( is.na(j) ) read_depth(i) else m[,j]
+            cors[,i] = cor(m, d)
+            means[i] = .colMeans(d, length(d), 1)    # the same as colMeans() of the full matrix
+        }
+        for (j in 1:length(isel))
+        {
+            out = paste("$dir/",depth_files[isel[j],2],".txt",sep="")
+            part = paste(out,".part",sep="")
+            write.table(paste(depth_files[,1],depth_files[,3],cors[j,],means,sep="\\t"),file=part, quote = FALSE, sep = "\\t", row.names = FALSE, col.names = FALSE)
+            if ( !file.rename(part,out) ) stop(paste("rename",part,out))
+        }
+    ];
+    $self->convex_exe("$outfile.r",$cmd);
+    $self->cmd(qq[touch $outfile]);
+}
+
+# On input takes N files ($args{files}), the first is the target file and the rest are the most correlated
+# samples. For each site take the median value and calculate log2 of the target vs median. Filter by
+# chromosome: the most correlated samples were selected from samples with the same sex for chrX ($args{expr})
+# and from all samples for autosomal chromosomes. The depths are normalized by the mean autosomal depth
+# of each sample ($args{norm}), otherwise chrX would be shifted relative to autosomes whenever the depth
+# of same-sex samples differs from the depth of all samples
+sub calc_log2r
+{
+    my ($self,%args) = @_;
+    my $out_fh = $args{out_fh};
+    my $files  = $args{files};
+    my $expr   = $args{chr_expr};
+    my $norm   = $args{norm};
+    my @fhs = ();
+    my @scale = ();
+    for (my $i=0; $i<@$files; $i++)
+    {
+        if ( !$$norm{$$files[$i]} ) { $self->throw("No mean depth for $$files[$i]\n"); }
+        push @scale,1/$$norm{$$files[$i]};
+        open(my $fh,"gunzip -c $$files[$i] |") or $self->throw("gunzip -c $$files[$i]: $!");
+        push @fhs,$fh;
+    }
+
+    my $log2 = log(2);
+    while (1)
+    {
+        my ($chr,$beg,$end,$obs);
+        my @val = ();
+        for (my $i=0; $i<@fhs; $i++)
+        {
+            my $fh = $fhs[$i];
+            my $line = <$fh>;
+            if ( !$line ) { close($fh); $fhs[$i] = undef; next; }
+            my @col = split(/\t/,$line);
+            chomp($col[-1]);
+            if ( !defined $chr )
+            {
+                ($chr,$beg,$end,undef,$obs) = (@col);
+                $obs = ($obs+0.01)*$scale[$i];
+            }
+            else
+            {
+                push @val,($col[-1]+0.01)*$scale[$i];
+            }
+        }
+        if ( !@val ) { last; }
+        if ( !($chr=~$expr) ) { next; }
+        @val = sort {$a<=>$b} @val;
+        my $median = $val[int(0.5*scalar @val)];
+        my $log2 = log($obs/$median)/$log2;
+        print $out_fh join("\t",$chr,$beg,$end,$log2)."\n";
+    }
+
+    for my $fh (@fhs)
+    {
+        if ( defined $fh ) { $self->throw("The files are out of sync!!\n"); }
+    }
+}
+
+
+# Throughout the code we use fragments of the original R code but mix it with a normal perl code
+# for clarity and easier maintanance
+sub call_cnvs
+{
+    my ($self,$outdir,$job) = @_;
+
+    my $dir = "$outdir.part";
+    $self->cmd("mkdir -p $dir");
+
+    # Generate breakpoints from the depth profile
+    #   input:
+    #       1	65465	65673	117	45.8    # the columns are: chr,beg,end,nReads,avgDepth
+    #       1	68937	70108	727	62.33
+    #       1	450640	451778	789	69.5
+    #       1	685616	686754	733	64.4
+    #   output:
+    #       #ReadsInRanges  #Breakpoints
+    #       (0,50]  0
+    #       (50,58] 50.01
+    #       (58,62] 58.01
+    #
+    #   scripts/convex.execute.R
+    #   scripts/convex.master.R
+    #   src/CoNVex/R/Breakpoints.R
+    #
+    $self->breakpoints($$job{depth},"$dir/breakpoints.txt");
+
+
+    # Generate L2 file, starting with correlations, pre-calculated for all samples at once
+    #   cd ~/sandbox/sw/convex-pipeline/build/convex-pipeline-4.0.0/
+    #   scripts/convex.execute.R    generate_l2_file
+    #   scripts/convex.master.R
+    #   scripts/convex.config.R
+    $self->cmd(qq[cp $$self{outdir}/correlations/$$job{bname}.txt $dir/correlations.txt]);
+
+    # For each position get the median value across the N=25 samples, do autosomal and sex chromosomes separately
+    open(my $fh,"| gzip -c > $dir/log2r.txt.gz") or $self->throw("gzip -c > $dir/log2r.txt.gz: $!");
+
+    # mean autosomal depths for normalization
+    my %norm = ();
+    for my $line (`cat $dir/correlations.txt`)
+    {
+        chomp($line);
+        my ($file,$sex,$cor,$mean) = split(/\t/,$line);
+        $norm{$file} = $mean;
+    }
+
+    # autosomal chromosomes, use all samples
+    my @files = grep {chomp} `cat $dir/correlations.txt | sort -k3,3gr | cut -f1 | tail -n +2 | head -$$self{nR2_samples}`;
+    $self->calc_log2r(out_fh=>$fh,files=>[$$job{depth},@files],chr_expr=>qr/^[0-9]+$/,norm=>\%norm);
+
+    # chrX, use only same-sex samples
+    @files = grep {chomp} `cat $dir/correlations.txt | sort -k3,3gr | awk '\$2=="$$job{sex}"' | cut -f1 | tail -n +2 | head -$$self{nR2_samples}`;
+    $self->calc_log2r(out_fh=>$fh,files=>[$$job{depth},@files],chr_expr=>qr/^X$/,norm=>\%norm);
+
+    close($fh) or $self->throw("close failed: gzip -c > $dir/log2r.txt.gz");
+
+
+
+    # Apply GAM correction
+    #   cd ~/sandbox/sw/convex-pipeline/build/convex-pipeline-4.0.0/
+    #   scripts/convex.execute.R    generate_l2_file
+    #   scripts/convex.master.R
+    #   scripts/convex.config.R
+    #   ../localgit/src/CoNVex/R/GAMCorrection.R
+    # The columns in the output file are
+    #   - Chr, Start, End
+    #   - ModelResid    (correlates very well with log2r, r2=0.995)
+    #   - SampleMADsInBins
+    #   - d...4.
+    #   - weight (based on number of reads and regional MAD)
+    #   - EWS - error weighted score (calculated from corrected log2 ratio and regional MADs; ../localgit/src/CoNVex/man/EWScore.Rd)
+    #
+    my $cmd = qq[
+        # last parameters: doNorm, gc_only, autosomes_only; CoNVex/man/GAMCorrection.Rd. The model is fitted on
+        # autosomes only so that chrX aneuploidies do not shift the autosomes
+        data = GAMCorrection("$dir/log2r.txt","$$self{features}","$$job{depth}","$dir/breakpoints.txt",0,0,1)
+        write.table(data, file="$dir/log2r_gam.txt", sep="\t", row.names=F, col.names=T, quote=F)
+    ];
+    $self->cmd(qq[zcat $dir/log2r.txt.gz | cut -f4 > $dir/log2r.txt]);
+    $self->convex_exe("$dir/gam.r",$cmd);
+    unlink("$dir/log2r.txt");
+
+
+    # Call CNVs
+    #   cd ~/sandbox/sw/convex-pipeline/build/convex-pipeline-4.0.0/
+    #   scripts/convex.execute.R
+    #   ../localgit/src/CoNVex/R/SWCNV.R
+    #   ../localgit/src/CoNVex/man/SWCNVCallCommands.Rd
+    $self->swa_calls(dir=>$dir,gam=>"$dir/log2r_gam.txt",sample=>$$job{bname},outfile=>"$dir/cnv-calls.txt");
+
+    $self->cmd(qq[bgzip -f $dir/log2r_gam.txt && tabix -S1 -s1 -b2 -e3 $dir/log2r_gam.txt.gz]);
+    rename($dir,$outdir) or $self->throw("rename $dir $outdir: $!");
+}
+
+# The same as CoNVex/R/Breakpoints.R: the read counts (+0.01) are sorted and split into chunks of 1000,
+# the maxima of the chunks are the boundaries of the read count bins. GAMCorrection uses the second
+# column, the first is the bin label as created by R's cut()
+sub breakpoints
+{
+    my ($self,$depth_file,$outfile) = @_;
+    my $max_bin_size = 1000;
+
+    my @reads = ();
+    open(my $fh,"gunzip -c $depth_file |") or $self->throw("gunzip -c $depth_file: $!");
+    while (my $line=<$fh>)
+    {
+        my @col = split(/\t/,$line);
+        push @reads,$col[3]+0.01;
+    }
+    close($fh) or $self->throw("close failed: gunzip -c $depth_file");
+    if ( !@reads ) { $self->throw("No data in $depth_file\n"); }
+    @reads = sort { $a<=>$b } @reads;
+
+    # The boundaries: 0, the maxima of all chunks but the last, the maximum+1; without duplicates
+    my @breaks = (0);
+    for (my $i=$max_bin_size-1; $i<$#reads; $i+=$max_bin_size)
+    {
+        if ( $reads[$i] != $breaks[-1] ) { push @breaks,$reads[$i]; }
+    }
+    push @breaks,$reads[-1]+1;
+
+    # R would fail or recycle values if a bin was empty, which can happen with many ties
+    my $ibin = 0;
+    my @nreads = (0) x (@breaks-1);
+    for my $x (@reads)
+    {
+        while ( $x > $breaks[$ibin+1] ) { $ibin++; }
+        $nreads[$ibin]++;
+    }
+    if ( grep { !$_ } @nreads ) { $self->throw("Empty read count bin in $depth_file, too many ties?\n"); }
+
+    # The labels as created by cut(): the boundaries formatted with 3 significant digits, more if needed to make them unique
+    my @labels;
+    for my $ndig (3..12)
+    {
+        @labels = map { sprintf("%.${ndig}g",$_) } @breaks;
+        if ( !grep { $labels[$_] eq $labels[$_-1] } (1..$#labels) ) { last; }
+    }
+
+    open($fh,'>',"$outfile.part") or $self->throw("$outfile.part: $!");
+    print $fh "#ReadsInRanges\t#Breakpoints\n";
+    for (my $i=0; $i<$#breaks; $i++)
+    {
+        print $fh "($labels[$i],$labels[$i+1]]\t".sprintf("%.15g",$breaks[$i])."\n";
+    }
+    close($fh) or $self->throw("close failed: $outfile.part");
+    rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
+}
+
+# Centromere positions from the UCSC gap table: chr => [beg,end] of the first centromere entry,
+# the chr prefix removed. The same as in CoNVex/R/SWCNV.R
+sub read_centromeres
+{
+    my ($self) = @_;
+    my %cen = ();
+    open(my $fh,"gzip -cdf $$self{centromeres} |") or $self->throw("gzip -cdf $$self{centromeres}: $!");
+    while (my $line=<$fh>)
+    {
+        if ( $line=~/^#/ ) { next; }
+        chomp($line);
+        my (undef,$chr,$beg,$end,undef,undef,undef,$type) = split(/\t/,$line);
+        if ( !defined $type or $type ne 'centromere' ) { next; }
+        $chr =~ s/^chr//i;
+        if ( !exists($cen{$chr}) ) { $cen{$chr} = [$beg,$end]; }
+    }
+    close($fh) or $self->throw("close failed: gzip -cdf $$self{centromeres}");
+    if ( !%cen ) { $self->throw("No centromeres found in $$self{centromeres}\n"); }
+    return \%cen;
+}
+
+# R's round(x,2): the closer of the two candidates, the even one in case of a tie
+sub round2
+{
+    my ($self,$x) = @_;
+    my $lo = POSIX::floor($x*100);
+    my $hi = POSIX::ceil($x*100);
+    my $dlo = $x - $lo/100;
+    my $dhi = $hi/100 - $x;
+    if ( $dhi < $dlo or ($dhi==$dlo && $hi%2==0) ) { return $hi/100; }
+    return $lo/100;
+}
+
+# Call CNVs with the Smith-Waterman algorithm (CoNVex/exec/swa), the same as CoNVex/R/SWCNV.R with its
+# helper functions GetCentroBoundaries.R and GetCNVStartEnd.R:
+#   - swa is run on each chromosome arm separately, once for gains and once for losses. An arm spans
+#     the probes that end before (left arm) or start after (right arm) the centromere
+#   - calls with convex_score = score/num_probes^dv >= t are reported
+#   - the swa calls are given by the start coordinates of the first and the last probe, they are
+#     converted to the start of the first probe and the end of the last probe
+# Unlike SWCNV.R, swa reads small per-chromosome temporary files, not the whole GAM file for each arm.
+# The swa logic is set by swa_args, see CoNVex/exec/swa.c.
+sub swa_calls
+{
+    my ($self,%args) = @_;
+
+    my %par =
+    (
+        p    => 2,      # p value for Smith-Waterman algorithm
+        tdel => 5,      # t value threshold CoNVex score (s) for the selection of deletion calls
+        tdup => 5,      # t value threshold CoNVex score (s) for the selection of duplication calls
+        dv   => 0.5,    # convex_score/(num_probes^dv) >= t is used for selecting CNV calls
+    );
+    my $cen = $self->read_centromeres();
+
+    # Read the probes and write one swa input file per chromosome: chr, start, EWS. The columns of the
+    # GAM file are Chr, Start, End, ModelResid, SampleMADsInBins, d...4., w, EWS
+    my %probes = ();    # chr => [ [start,end], ... ]
+    my @chrs   = ();
+    my %fhs    = ();
+    open(my $in,'<',$args{gam}) or $self->throw("$args{gam}: $!");
+    my $hdr = <$in>;
+    if ( !defined $hdr or !($hdr=~/^Chr\t/) ) { $self->throw("Expected header line in $args{gam}\n"); }
+    while (my $line=<$in>)
+    {
+        chomp($line);
+        my ($chr,$beg,$end,undef,undef,undef,undef,$ews) = split(/\t/,$line);
+        if ( !defined $ews ) { $self->throw("Could not parse $args{gam}: $line\n"); }
+        if ( !exists($fhs{$chr}) )
+        {
+            push @chrs,$chr;
+            open($fhs{$chr},'>',"$args{dir}/swa.$chr.txt") or $self->throw("$args{dir}/swa.$chr.txt: $!");
+        }
+        print {$fhs{$chr}} "$chr\t$beg\t$ews\n";
+        push @{$probes{$chr}},[$beg,$end];
+    }
+    close($in) or $self->throw("close failed: $args{gam}");
+    for my $chr (@chrs) { close($fhs{$chr}) or $self->throw("close failed: $args{dir}/swa.$chr.txt"); }
+
+    my %calls = ( DUP=>[], DEL=>[] );
+    for my $chr (@chrs)
+    {
+        if ( !exists($$cen{$chr}) ) { $self->throw("No centromere for chromosome $chr in $$self{centromeres}\n"); }
+        my ($cen_beg,$cen_end) = @{$$cen{$chr}};
+        my @left  = grep { $$_[1] < $cen_beg } @{$probes{$chr}};
+        my @right = grep { $$_[0] > $cen_end } @{$probes{$chr}};
+        for my $arm (\@left,\@right)
+        {
+            if ( !@$arm ) { next; }
+            my $beg = (sort { $a<=>$b } map { $$_[0] } @$arm)[0];
+            my $end = (sort { $b<=>$a } map { $$_[1] } @$arm)[0];
+            for my $type (qw(DUP DEL))
+            {
+                my $sign = $type eq 'DUP' ? 1 : -1;
+                my $thr  = $type eq 'DUP' ? $par{tdup} : $par{tdel};
+                my @out  = $self->cmd(qq[$$self{swa} $$self{swa_args} -f $args{dir}/swa.$chr.txt -c $chr -s $beg -e $end -r 3 -p $par{p} -g $sign],verbose=>0);
+                my @arm_calls = ();
+                for my $line (@out)
+                {
+                    if ( $line=~/^Chr\t/ or $line=~/^No results to print/ ) { next; }
+                    my ($call_chr,$call_beg,$call_end,$nprobes,$score) = split(/\t/,$line);
+                    chomp($score);
+                    s/^\s+// for ($call_beg,$call_end,$score);
+                    if ( $score / $nprobes**$par{dv} < $thr ) { next; }
+                    push @arm_calls,[$call_beg,$call_end,$nprobes,$score];
+                }
+                push @{$calls{$type}}, map { [$chr,@$_] } sort { $$a[0]<=>$$b[0] || $$a[1]<=>$$b[1] } @arm_calls;
+            }
+        }
+    }
+    for my $chr (@chrs) { unlink("$args{dir}/swa.$chr.txt"); }
+
+    # Convert to the start of the first probe and the end of the last probe
+    open(my $out,'>',"$args{outfile}.part") or $self->throw("$args{outfile}.part: $!");
+    print $out join("\t",qw(chr start end num_probes convex_score cnv_type sample_id))."\n";
+    for my $type (qw(DUP DEL))
+    {
+        for my $call (@{$calls{$type}})
+        {
+            my ($chr,$call_beg,$call_end,$nprobes,$score) = @$call;
+            if ( $call_beg > $call_end ) { $self->throw("swa returned reversed coordinates: $chr:$call_beg-$call_end\n"); }
+            my @hits = grep { $$_[0]>=$call_beg && $$_[0]<=$call_end } @{$probes{$chr}};
+            if ( !@hits ) { $self->throw("No probes found for the swa call: $chr:$call_beg-$call_end\n"); }
+            my $beg = (sort { $a<=>$b } map { $$_[0] } @hits)[0];
+            my $end = (sort { $b<=>$a } map { $$_[1] } @hits)[0];
+            my $convex_score = $self->round2($score / $nprobes**$par{dv});
+            print $out join("\t",$chr,$beg,$end,$nprobes,sprintf("%.15g",$convex_score),$type,$args{sample})."\n";
+        }
+    }
+    close($out) or $self->throw("close failed: $args{outfile}.part");
+    rename("$args{outfile}.part",$args{outfile}) or $self->throw("rename $args{outfile}.part $args{outfile}: $!");
+}
+
+sub merge_batches
+{
+    my ($self,$outfile,$jobs) = @_;
+
+    # convention used by the fasta reference: chr1 vs 1
+    my $chr_prefix = undef;
+    my $fst_line = (`head $$self{fa_ref}`)[0];
+    if ( $fst_line=~/^>(chr)/i ) { $chr_prefix = $1; }
+
+    open(my $fh,"| gzip -c > $$self{outdir}/convex.txt.gz") or $self->throw("gzip -c > $$self{outdir}/convex.txt.gz: $!");
+    print $fh '#'.join("\t",qw(chr beg end sample type qual nprobes))."\n";
+    for my $job (@$jobs)
+    {
+        open(my $in,'<',"$$job{cnvs}/cnv-calls.txt") or $self->throw("$$job{cnvs}/cnv-calls.txt: $!");
+        my $hdr = <$in>;
+        my $txt = join("\t",qw(chr start end num_probes convex_score cnv_type sample_id))."\n";
+        if ( $hdr ne $txt ) { $self->throw("Header different than expected: $txt"); }
+        while (my $line=<$in>)
+        {
+            chomp($line);
+            my @col = split(/\t/,$line);
+            if ( defined($chr_prefix) ) { $col[0] = "$chr_prefix$col[0]"; }
+            print $fh join("\t",$col[0],$col[1],$col[2],$col[6],$col[5],$col[4],$col[3])."\n";
+        }
+        close($in) or $self->throw("close failed: $$job{cnvs}/cnv-calls.txt");
+    }
+    close($fh) or $self->throw("close failed: gzip -c > $$self{outdir}/convex.txt.gz");
+
+    $self->cmd(qq[zcat $$self{outdir}/convex.txt.gz | cut -f1-6 | gzip -c > $outfile.part && mv $outfile.part $outfile]);
+}
+
+

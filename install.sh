@@ -77,13 +77,16 @@ if [ "$?" != "0" ]; then
     echo 'export PERL5LIB='$dst_dir'/vr-runner/modules:$PERL5LIB' >> $dst_dir/setenv.sh
 fi
 
-# - run-convex pipeline
-run-convex +sampleconf 2>/dev/null
-if [ "$?" != "111" ]; then
-    if [ ! -e CoNVex/utils/run-convex ]; then
-        git clone --depth 1 https://github.com/HurlesGroupSanger/CoNVex.git || exit 1
-    fi
-    echo 'export PATH='$dst_dir'/CoNVex/utils:$PATH' >> $dst_dir/setenv.sh
+# - CoNVex R and java code used by run-convex
+: "${CONVEX_DIR:=$dst_dir/CoNVex}"
+if [ ! -e "$CONVEX_DIR/R/SWCNV.R" ]; then
+    git clone --depth 1 https://github.com/HurlesGroupSanger/CoNVex.git "$CONVEX_DIR" || exit 1
+fi
+CONVEX_DIR=`realpath "$CONVEX_DIR"` || exit 1
+echo "export CONVEX_DIR='$CONVEX_DIR'" >> $dst_dir/setenv.sh
+if [ ! -x "$CONVEX_DIR/exec/swa" ]; then
+    check_commands make gcc || exit 1
+    make -C "$CONVEX_DIR/exec" swa || exit 1
 fi
 
 # - samtools, annot-tsv
