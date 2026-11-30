@@ -33,6 +33,8 @@ sub new
     $$self{fa_ref}      = 'ref.fa';
     $$self{baits}       = 'baits.txt';
     $$self{nbatch}      = 100;
+    $$self{depth_dir}   = undef;
+    $$self{calls_per_job} = undef;
     $$self{_sampleconf} = q[
 
         # ExomeDepth can be installed with
@@ -47,7 +49,8 @@ sub new
         rscript  => ']. $$self{rscript} .q[',
         samtools => ']. $$self{samtools} .q[',
 
-        # If defined, fetch alignments from iRODS when not found locally
+        # If defined, fetch alignments from iRODS when not found locally. The alignments are fetched
+        # into $TMPDIR on the compute node, or into the output directory if $TMPDIR is not set
         iget => undef,
 
         # Reference sequence
@@ -59,6 +62,15 @@ sub new
         # Number of samples per batch
         nbatch   => ]. $$self{nbatch} .q[,
 
+        # Number of samples to call in one job. The batch coverage is read once per job,
+        # set to a smaller number to trade more IO for more parallelism. If not set, the
+        # whole batch is called in one job.
+        calls_per_job => undef,
+
+        # Output directory of run-cnv-depth with pre-computed depth profiles, can be also
+        # given via the -d command line option. Missing profiles are computed by this pipeline.
+        depth_dir => undef,
+
         # Uncomment if default farm limits are exceeded
         # limits  => { memory=>3_500, runtime=>5*60 },
 
@@ -68,7 +80,8 @@ sub new
         "About: Run the ExomeDepth pipeline\n" .
         "Usage: run-exomedepth\n" .
         "Options:\n" .
-        "   -b, --bam-sample-sex <file>     File with the list of bam\\tsex\n" .
+        "   -b, --bam-sample-sex <file>     File with the list of bam\\tsample\\tsex\n" .
+        "   -d, --depth-dir <dir>           Pre-computed depth profiles, the output directory of run-cnv-depth\n" .
         "   -o, --outdir <dir>              Output directory\n" .
         "   -r, --bait-regions <file>       BED file with bait regions\n" .
         "\n";
@@ -82,6 +95,7 @@ sub parse_args
     while (defined(my $arg=shift(@ARGV)))
     {
         if ( $arg eq '-b' or $arg eq '--bam-sample-sex' ) { $$self{bam_sample_sex}=shift(@ARGV); next; }
+        if ( $arg eq '-d' or $arg eq '--depth-dir' ) { $$self{depth_dir}=shift(@ARGV); next; }
         if ( $arg eq '-r' or $arg eq '--bait-regions' ) { $$self{baits}=shift(@ARGV); next; }
         if ( $arg eq '-o' or $arg eq '--outdir' ) { $$self{outdir}=shift(@ARGV); next; }
         $self->throw();
@@ -109,19 +123,34 @@ sub main
     $self->spawn('run_cmd',$$self{targets},$cmd);
     $self->wait;
 
+    if ( $self->init_depth_dir('exomedepth',$$self{baits},'baits.bed') )
+    {
+        for my $job (@$jobs)
+        {
+            $self->link_depth($$job{bedcov},"bedcov/$$job{bname}.gz",$job);
+        }
+    }
+
     for my $job (@$jobs)
     {
         $self->spawn('coverage',$$job{bedcov},$job);
     }
     $self->wait;
 
+    # Read the batch coverage once and call multiple samples in one job
     for (my $i=0; $i<@$batches; $i++)
     {
-        for (my $j=0; $j<@{$$batches[$i]}; $j++)
+        my $batch = $$batches[$i];
+        my $n = $$self{calls_per_job} ? $$self{calls_per_job} : scalar @$batch;
+        for my $job (@$batch) { $$job{cnvs} = "$$self{outdir}/cnvs/$$job{bname}.txt.gz"; }
+        for (my $j=0; $j<@$batch; $j+=$n)
         {
-            my $job = $$batches[$i][$j];
-            $$job{cnvs} = "$$self{outdir}/cnvs/$$job{bname}.txt.gz";
-            $self->spawn('call_cnvs',$$job{cnvs},$j,$$batches[$i]);
+            my $jend = $j+$n-1 < $#$batch ? $j+$n-1 : $#$batch;
+            # the done file is not enough, outputs of individual samples may have been removed
+            my @todo = grep { !$self->is_finished($$batch[$_]{cnvs}) } ($j..$jend);
+            if ( !@todo ) { next; }
+            unlink("$$self{outdir}/cnvs/batch.$i.$j.done");
+            $self->spawn('call_cnvs',"$$self{outdir}/cnvs/batch.$i.$j.done",[$j..$jend],$batch);
         }
     }
     $self->wait;
@@ -158,11 +187,12 @@ sub run_cmd
     $self->cmd($cmd);
 }
 
+# Reads with MAPQ<30 are excluded, the same as in the other callers, see run-cnv-depth
 sub coverage
 {
     my ($self,$outfile,$job) = @_;
     my $bam = $self->stage_alignment($outfile,$$job{aln});
-    $self->cmd(qq[$$self{samtools} bedcov -c $$self{baits} $bam | awk 'BEGIN {OFS="\\t"} {print \$1,\$2,\$3,\$NF}' | gzip -c > $outfile.part]);
+    $self->cmd(qq[$$self{samtools} bedcov -c -Q 30 --reference $$self{fa_ref} $$self{baits} $bam | awk 'BEGIN {OFS="\\t"} {print \$1,\$2,\$3,\$NF}' | gzip -c > $outfile.part]);
     $self->clean_alignment($bam,$$job{aln});
     rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
 }
@@ -278,58 +308,62 @@ sub run_rcode
     $self->cmd(qq[$$self{rscript} $script]);
 }
 
+# Call samples $isel (indexes into @$batch), the rest of the batch serves as the reference set.
+# The batch coverage is read only once, finished samples are skipped when the job is rerun.
 sub call_cnvs
 {
-    my ($self,$outfile,$ismpl,$batch) = @_;
-    my @bedcov = ( $$batch[$ismpl]{bedcov} );
-    my @names  = ( $$batch[$ismpl]{bname} );
-    for (my $i=0; $i<@$batch; $i++)
-    {
-        if ( $i==$ismpl ) { next; }
-        push @bedcov,$$batch[$i]{bedcov};
-        push @names,$$batch[$i]{bname};
-    }
-    my $bedcov = join("',\n'",@bedcov);
-    my $names  = join("','",@names);
+    my ($self,$outfile,$isel,$batch) = @_;
+    my $bedcov = join("',\n'",map { $$_{bedcov} } @$batch);
+    my $names  = join("','",map { $$_{bname} } @$batch);
+    my $cnvs   = join("',\n'",map { $$batch[$_]{cnvs} } @$isel);
+    my $icols  = join(',',map { $_+4 } @$isel);
     $self->run_rcode("$outfile.r",qq[
         library(ExomeDepth)
         names <- c('chromosome','start','end','$names')
         files <- c('$bedcov')
+        cnvs  <- c('$cnvs')
+        icols <- c($icols)
         exomes <- read.table(files[1])
         for (i in 2:length(files))
         {
             x <- read.table(files[i])
-            if ( !identical(exomes[,1],x[,1]) ) stop(paste('Different regions? ',files[0],files[1]))
-            if ( !identical(exomes[,2],x[,2]) ) stop(paste('Different regions? ',files[0],files[1]))
-            if ( !identical(exomes[,3],x[,3]) ) stop(paste('Different regions? ',files[0],files[1]))
+            if ( !identical(exomes[,1],x[,1]) ) stop(paste('Different regions? ',files[1],files[i]))
+            if ( !identical(exomes[,2],x[,2]) ) stop(paste('Different regions? ',files[1],files[i]))
+            if ( !identical(exomes[,3],x[,3]) ) stop(paste('Different regions? ',files[1],files[i]))
             exomes <- cbind(exomes,x[,4])
         }
         colnames(exomes) <- names
         targets <- as(exomes[,1:3],'data.frame')
         colnames(targets) <- c('chromosome','start','end')
-        my.test <- exomes[,4]
-        ref.set <- as.matrix(exomes[,5:ncol(exomes)])
-        my.choice <- select.reference.set(
-            test.counts = my.test,
-            reference.counts = ref.set,
-            bin.length = (targets\$end - targets\$start)/1000,
-            n.bins.reduced = 10000)
-        my.matrix <- as.matrix(exomes[, my.choice\$reference.choice, drop = FALSE])
-        my.ref <- apply(X = my.matrix, MAR = 1, FUN = sum)
-        callset <- new(
-            'ExomeDepth',
-            test = my.test,
-            reference = my.ref,
-            formula = 'cbind(test, reference) ~ 1')
-        callset <- CallCNVs(x = callset,
-            transition.probability = 10^-4,
-            chromosome = targets\$chromosome,
-            start = targets\$start,
-            end = targets\$end,
-            name = targets\$start)
-        write.table(callset\@CNV.calls,file=gzfile('$outfile.part'),sep="\\t",row.names=FALSE,quote=FALSE)
+        for (j in 1:length(icols))
+        {
+            if ( file.exists(cnvs[j]) ) next
+            part <- paste(cnvs[j],'.part',sep='')
+            my.test <- exomes[,icols[j]]
+            ref.set <- as.matrix(exomes[,setdiff(4:ncol(exomes),icols[j])])
+            my.choice <- select.reference.set(
+                test.counts = my.test,
+                reference.counts = ref.set,
+                bin.length = (targets\$end - targets\$start)/1000,
+                n.bins.reduced = 10000)
+            my.matrix <- as.matrix(exomes[, my.choice\$reference.choice, drop = FALSE])
+            my.ref <- apply(X = my.matrix, MAR = 1, FUN = sum)
+            callset <- new(
+                'ExomeDepth',
+                test = my.test,
+                reference = my.ref,
+                formula = 'cbind(test, reference) ~ 1')
+            callset <- CallCNVs(x = callset,
+                transition.probability = 10^-4,
+                chromosome = targets\$chromosome,
+                start = targets\$start,
+                end = targets\$end,
+                name = targets\$start)
+            write.table(callset\@CNV.calls,file=gzfile(part),sep="\\t",row.names=FALSE,quote=FALSE)
+            if ( !file.rename(part,cnvs[j]) ) stop(paste('rename',part,cnvs[j]))
+        }
     ]);
-    rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
+    $self->cmd(qq[touch $outfile]);
 }
 
 sub merge_cnvs

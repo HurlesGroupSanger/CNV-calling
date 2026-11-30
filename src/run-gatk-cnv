@@ -1,0 +1,913 @@
+#!/usr/bin/env perl
+#
+# Author: petr.danecek@sanger
+#
+# Germline cohort calling: https://gatk.broadinstitute.org/hc/en-us/articles/360035531152
+#
+
+use strict;
+use warnings;
+use Carp;
+
+my $runner = myRunner->new();
+$runner->run();
+exit;
+
+#--------------------------------
+
+package myRunner;
+use FindBin;
+use lib $FindBin::RealBin;
+use base qw(CNVRunner);
+use strict;
+use warnings;
+use Digest::SHA;
+use Data::Dumper;
+use Cwd qw(abs_path);
+
+sub new
+{
+    my ($class,@args) = @_;
+    my $self = $class->SUPER::new(@args);
+    $$self{verbose}                     = 1;
+    $$self{gatk}                        = 'gatk';
+    $$self{picard}                      = undef;
+    $$self{bcftools}                    = 'bcftools';
+    $$self{samtools}                    = 'samtools';
+    $$self{iget}                        = undef;
+    $$self{stage_dir}                   = undef;
+    $$self{depth_dir}                   = undef;
+    $$self{rscript}                     = 'Rscript';
+    $$self{annot_tsv}                   = 'annot-tsv';
+    $$self{fa_ref}                      = 'ref.fa';
+    $$self{baits}                       = undef;
+    $$self{bed_pca}                     = undef;
+    $$self{bed_annots}                  = undef;
+    $$self{exclude_intervals}           = undef;
+    $$self{ploidy_priors}               = undef;
+    $$self{mappability_track}           = undef;
+    $$self{segmental_duplication_track} = undef;
+    $$self{nbatch}                      = 100;
+    $$self{min_batch}                   = 30;
+    $$self{padding}                     = 250;
+    $$self{scatter_intervals}           = 0;
+    $$self{min_qs}                      = 0;
+    $$self{tool_options}                = {};
+    $$self{_sampleconf} = q[
+        # Germline COHORT mode. Each technical cohort must use compatible
+        # capture kits, library preparation and sequencing protocols.
+        gatk      => 'gatk',
+        picard    => undef,       # undef uses GATK's bundled Picard tools
+        bcftools  => 'bcftools',
+        samtools  => 'samtools',   # used to index alignments fetched from iRODS
+        fa_ref    => 'ref.fa',
+        baits     => 'baits.bed',
+
+        # If defined, fetch alignments from iRODS when not found locally. The alignments are
+        # fetched into stage_dir, variables are expanded on the compute node. If not set, $TMPDIR is
+        # used or, if $TMPDIR is not set either, the output directory
+        iget      => undef,
+        stage_dir => undef,
+
+        # Output directory of run-cnv-depth with pre-computed read counts, can be also
+        # given via the -d command line option. Missing counts are computed by this pipeline.
+        depth_dir => undef,
+
+        # Target cohort size; a short final batch is merged into the previous one.
+        # Sexes are NOT separated. For multiple protocols use -B LABEL:list1,list2.
+        nbatch    => 100,
+        min_batch => 30,
+        padding   => 250,         # WES: no binning; pad capture targets
+
+        # Optional build-matched PAR/centromere/problem-region BED or interval list.
+        # PARs need special handling for meaningful sex-chromosome CNV calls.
+        exclude_intervals => undef,
+
+        # 0 models all retained targets together. Scattering trades memory for
+        # smaller models; each shard must still represent diverse genomic regions.
+        scatter_intervals => 0,
+
+        # Optional GATK-format annotations and contig-ploidy prior table.
+        # Supplied annotations must match the preprocessed intervals exactly.
+        bed_annots => undef,
+        ploidy_priors => undef,
+        mappability_track => undef,
+        segmental_duplication_track => undef,
+
+        # Summary QS cutoff. 0 retains all variant segments for QC; calibrate on
+        # validation data. Original per-sample VCFs are always retained.
+        min_qs => 0,
+
+        # Use the installed GATK version's model/inference defaults. Record and
+        # validate that version; override individual settings only deliberately.
+        tool_options => {
+            PreprocessIntervals => '',
+            FilterIntervals => '',
+            DetermineGermlineContigPloidy => '',
+            GermlineCNVCaller => '',
+            PostprocessGermlineCNVCalls => '',
+        },
+
+        # Optional PCA of counts before choosing technical cohorts (-p - or lists).
+        bed_pca => undef,
+        annot_tsv => 'annot-tsv',
+        rscript => 'Rscript',
+        # limits => { GermlineCNVCaller => { memory=>16_000, runtime=>24*60 } },
+    ]."\n";
+    $$self{usage} .=
+        "About: Call germline population CNVs using GATK COHORT mode\n" .
+        "Usage: run-gatk-cnv +config config.txt -b bam-sample-sex.txt -o NEW_OUTDIR\n" .
+        "Options:\n" .
+        "   -B, --batch LABEL:-|LIST     All samples (-) or comma-separated technical-cohort sample lists\n" .
+        "   -b, --bam-sample-sex FILE    BAM/CRAM, sample ID (must match RG SM), optional sex M/F/U\n" .
+        "   -d, --depth-dir DIR          Pre-computed read counts, the output directory of run-cnv-depth\n" .
+        "   -o, --outdir DIR             New output directory, or resume with identical inputs/settings\n" .
+        "   -p, --PCA -|LIST             Run counts/PCA only to help choose technical cohorts\n" .
+        "   -r, --bait-regions FILE      BED capture targets\n\n";
+    return $self;
+}
+
+sub parse_args
+{
+    my ($self) = @_;
+    while (defined(my $arg=shift(@ARGV)))
+    {
+        if ( $arg eq '-B' or $arg eq '--batch' ) { $$self{batches}=shift(@ARGV); next; }
+        if ( $arg eq '-p' or $arg eq '--PCA' ) { $$self{run_PCA}=shift(@ARGV); next; }
+        if ( $arg eq '-b' or $arg eq '--bam-sample-sex' ) { $$self{bam_sample_sex}=shift(@ARGV); next; }
+        if ( $arg eq '-d' or $arg eq '--depth-dir' ) { $$self{depth_dir}=shift(@ARGV); next; }
+        if ( $arg eq '-r' or $arg eq '--bait-regions' ) { $$self{baits}=shift(@ARGV); next; }
+        if ( $arg eq '-o' or $arg eq '--outdir' ) { $$self{outdir}=shift(@ARGV); next; }
+        $self->throw("Unknown option: $arg");
+    }
+    for my $key (qw(outdir bam_sample_sex baits fa_ref))
+    {
+        if ( !defined($$self{$key}) or $$self{$key} eq '' ) { $self->throw("Missing required setting: $key"); }
+    }
+    for my $key (qw(nbatch min_batch))
+    {
+        if ( $$self{$key} !~ /^\d+$/ or $$self{$key}<2 ) { $self->throw("Expected $key >= 2"); }
+    }
+    if ( $$self{nbatch}<$$self{min_batch} ) { $self->throw("nbatch must be >= min_batch"); }
+    for my $key (qw(padding scatter_intervals min_qs))
+    {
+        if ( $$self{$key} !~ /^\d+$/ ) { $self->throw("Expected a nonnegative integer: $key"); }
+    }
+    for my $key (qw(bam_sample_sex baits fa_ref bed_annots exclude_intervals ploidy_priors mappability_track segmental_duplication_track bed_pca))
+    {
+        if ( defined($$self{$key}) && !-r $$self{$key} ) { $self->throw("Cannot read $key: $$self{$key}"); }
+    }
+    $$self{project} = 'all';
+    if ( defined($$self{batches}) )
+    {
+        if ( $$self{batches} !~ /^([A-Za-z0-9][A-Za-z0-9_.-]*):(.+)$/ ) { $self->throw("Expected -B LABEL:- or LABEL:list1,list2"); }
+        $$self{project}=$1;
+        $$self{batch_lists}=$2;
+    }
+    if ( defined($$self{run_PCA}) && !defined($$self{bed_pca}) ) { $self->throw("PCA requires bed_pca in the config"); }
+    $self->set_temp_dir($$self{outdir});
+}
+
+sub options
+{
+    my ($self,$tool) = @_;
+    my $options = $$self{tool_options}{$tool} || '';
+    if ( ref($options) ) { $self->throw("tool_options/$tool must be a command line string"); }
+    return $options;
+}
+
+sub run_python
+{
+    my ($self,$cmd,$label) = @_;
+    my $cache = abs_path($$self{outdir})."/python-cache/$label";
+    $self->cmd("mkdir -p $cache");
+    local $ENV{THEANO_FLAGS} = join(',',grep {length} ($ENV{THEANO_FLAGS} || '',"base_compiledir=$cache"));
+    local $ENV{PYTENSOR_FLAGS} = join(',',grep {length} ($ENV{PYTENSOR_FLAGS} || '',"base_compiledir=$cache"));
+    $self->cmd($cmd);
+    $self->cmd("rm -rf $cache");
+}
+
+sub read_text
+{
+    my ($self,$file) = @_;
+    open(my $fh,'<',$file) or $self->throw("$file: $!");
+    my $text = do { local $/; <$fh> };
+    close($fh) or $self->throw("close failed: $file");
+    return defined($text) ? $text : '';
+}
+
+sub check_run
+{
+    my ($self) = @_;
+    my @version = $self->cmd("$$self{gatk} --version 2>&1");
+    my ($version) = join('',@version) =~ /(?<!\d)(4\.\d+\.\d+\.\d+)(?!\d)/;
+    if ( !defined($version) ) { $self->throw("Expected GATK 4; could not identify its version"); }
+    my %settings = map { $_=>$$self{$_} } qw(gatk picard bcftools rscript fa_ref baits batches nbatch min_batch padding scatter_intervals min_qs bed_annots exclude_intervals ploidy_priors mappability_track segmental_duplication_track tool_options run_PCA bed_pca);
+    my @files = ($$self{bam_sample_sex},$$self{baits});
+    for my $key (qw(bed_annots exclude_intervals ploidy_priors mappability_track segmental_duplication_track bed_pca))
+    {
+        if ( defined($$self{$key}) ) { push @files,$$self{$key}; }
+    }
+    if ( defined($$self{batch_lists}) && $$self{batch_lists} ne '-' ) { push @files,split(/,/,$$self{batch_lists}); }
+    if ( defined($$self{run_PCA}) && $$self{run_PCA} ne '-' ) { push @files,split(/,/,$$self{run_PCA}); }
+    my $signature = "germline-cohort-v2\n$version\n" . Data::Dumper->new([\%settings])->Sortkeys(1)->Terse(1)->Dump;
+    my $digest = Digest::SHA->new(256);
+    $digest->add($signature);
+    for my $file (@files)
+    {
+        open(my $fh,'<',$file) or $self->throw("$file: $!");
+        $digest->add("$file\n");
+        $digest->addfile($fh);
+        close($fh) or $self->throw($!);
+    }
+    my @stat = stat($$self{fa_ref});
+    $digest->add(join("\t",abs_path($$self{fa_ref}),$stat[7],$stat[9]));
+    for my $line (split(/\n/,$self->read_text($$self{bam_sample_sex})))
+    {
+        next if $line =~ /^\s*(?:#|$)/;
+        $line =~ s/^\s+//;
+        my ($bam) = split(/\s+/,$line);
+        if ( !-e $bam && defined($$self{iget}) ) { $digest->add("$bam\n"); next; }
+        my @stat = stat($bam);
+        if ( !@stat ) { $self->throw("Cannot stat alignment: $bam"); }
+        $digest->add(join("\t",abs_path($bam),$stat[7],$stat[9]));
+    }
+    $signature = $digest->hexdigest."\n";
+    my $file = "$$self{outdir}/run.signature";
+    if ( -e $file )
+    {
+        if ( $self->read_text($file) ne $signature ) { $self->throw("Inputs, GATK version or analysis settings changed. Use a new output directory."); }
+        return;
+    }
+    if ( -d $$self{outdir} )
+    {
+        opendir(my $dh,$$self{outdir}) or $self->throw("$$self{outdir}: $!");
+        my @old = grep { $_ ne '.' && $_ ne '..' } readdir($dh);
+        closedir($dh);
+        if ( @old ) { $self->throw("Output directory is not empty and has no run signature. Use a new output directory."); }
+    }
+    $self->cmd("mkdir -p $$self{outdir}");
+    open(my $fh,'>',$file) or $self->throw("$file: $!");
+    print $fh $signature;
+    close($fh) or $self->throw("close failed: $file");
+    open($fh,'>',"$$self{outdir}/gatk-version.txt") or $self->throw($!);
+    print $fh @version;
+    close($fh) or $self->throw($!);
+}
+
+sub main
+{
+    my ($self) = @_;
+    $self->parse_args();
+    $self->check_run();
+    $self->save_config('config.txt');
+    my ($jobs,$batches) = $self->read_jobs();
+    my $root = "$$self{outdir}/$$self{project}";
+    my $intervals = "$$self{outdir}/preprocessed.interval_list";
+    my $annots = "$$self{outdir}/baits.annotated.tsv";
+
+    # All counts and annotations refer to this one ordered set of intervals.
+    $self->spawn('preprocess',$intervals);
+    $self->wait;
+    $self->spawn('annotate',$annots,$intervals);
+    $self->wait;
+    if ( $self->init_depth_dir('gatk',$intervals,'preprocessed.interval_list') )
+    {
+        for my $job (@$jobs) { $self->link_depth($$job{bedcov},"read-counts/$$job{bname}.counts.tsv.gz",$job); }
+    }
+    $self->stage_limits('CollectReadCounts');
+    for my $job (@$jobs) { $self->spawn('collect_counts',$$job{bedcov},$job,$intervals); }
+    $self->wait;
+    $self->reset_limits();
+    if ( defined($$self{run_PCA}) )
+    {
+        $self->spawn('run_PCA',"$$self{outdir}/PCA.done",$$self{run_PCA},$jobs);
+        $self->wait;
+        $self->all_done;
+    }
+
+    my $priors = $$self{ploidy_priors} || "$$self{outdir}/ploidy-priors.txt";
+    if ( !defined($$self{ploidy_priors}) ) { $self->create_ploidy_priors($priors,$intervals); }
+    for (my $i=0; $i<@$batches; $i++)
+    {
+        my $dir = "$root/batch.$i";
+        my @files = map { "--input $$_{bedcov}" } @{$$batches[$i]};
+        my $extra = $self->options('FilterIntervals');
+        $extra .= " -XL $$self{exclude_intervals}" if defined($$self{exclude_intervals});
+        my $cmd = "$$self{gatk} FilterIntervals -L $intervals --annotated-intervals $annots " . join(' ',@files) .
+            " --interval-merging-rule OVERLAPPING_ONLY $extra -O $dir/filtered.part.interval_list";
+        $self->spawn('run_intervals',"$dir/filtered.interval_list",$cmd,"$dir/filtered.part.interval_list");
+    }
+    $self->wait;
+    $self->stage_limits('DetermineGermlineContigPloidy');
+    for (my $i=0; $i<@$batches; $i++) { $self->spawn('ploidy',"$root/batch.$i/ploidy",$$batches[$i],$priors,$i); }
+    $self->wait;
+    $self->reset_limits();
+    for (my $i=0; $i<@$batches; $i++) { $self->spawn('scatter',"$root/batch.$i/scatter","$root/batch.$i/filtered.interval_list"); }
+    $self->wait;
+
+    $self->stage_limits('GermlineCNVCaller');
+    for (my $i=0; $i<@$batches; $i++)
+    {
+        my @shards = $self->shards("$root/batch.$i/scatter");
+        for (my $j=0; $j<@shards; $j++)
+        {
+            $self->spawn('germline_cnv_caller',"$root/batch.$i/cnvs/$j.tgz",$$batches[$i],$shards[$j],$i,$j);
+        }
+    }
+    $self->wait;
+    $self->reset_limits();
+
+    $self->stage_limits('PostprocessGermlineCNVCalls');
+    $self->cmd("mkdir -p $root/postprocess/copy-ratios $root/postprocess/vcf-intervals $root/postprocess/vcf-segments");
+    for (my $i=0; $i<@$batches; $i++)
+    {
+        my $dir = "$root/batch.$i";
+        my @shards = $self->shards("$dir/scatter");
+        if ( $self->is_finished("$dir/postprocess.done") ) { next; }
+        $self->spawn('prepare_batch',"$dir/calls","$dir/cnvs",scalar @shards);
+        $self->wait;
+        for (my $j=0; $j<@{$$batches[$i]}; $j++)
+        {
+            my $job = $$batches[$i][$j];
+            $self->spawn('postprocess',$$job{cnvs},$job,$i,$j);
+        }
+        $self->wait;
+        $self->cmd("touch $dir/postprocess.done && rm -rf $dir/calls");
+    }
+    $self->reset_limits();
+    $self->spawn('merge_cnvs',"$root/cnvs.txt.gz",$jobs);
+    $self->wait;
+    $self->clean($$self{outdir});
+    $self->all_done;
+}
+
+sub stage_limits
+{
+    my ($self,$tool) = @_;
+    $self->set_limits(%{$$self{limits}{$tool}}) if exists($$self{limits}{$tool});
+}
+sub save_config
+{
+    my ($self,$name) = @_;
+    my $file = "$$self{outdir}/$name";
+    if ( -e $file ) { return; }
+    open(my $fh,'>',$file) or $self->throw("$file: $!");
+    print $fh '# '.$$self{_about}."\n";
+    if ( defined($$self{_config}) ) { print $fh $self->read_text($$self{_config}); }
+    close($fh) or $self->throw("close failed: $file");
+}
+sub run_cmd
+{
+    my ($self,$outfile,$cmd) = @_;
+    $self->cmd($cmd);
+}
+sub run_intervals
+{
+    my ($self,$outfile,$cmd,$part) = @_;
+    $self->cmd($cmd);
+    $self->intervals($part);
+    rename($part,$outfile) or $self->throw("rename $outfile: $!");
+}
+sub intervals
+{
+    my ($self,$file) = @_;
+    open(my $fh,'<',$file) or $self->throw("$file: $!");
+    my @intervals;
+    while (my $line=<$fh>)
+    {
+        next if $line =~ /^\@/ || $line =~ /^\s*$/;
+        my @v = split(/\s+/,$line);
+        if ( @v<3 || $v[1]!~/^\d+$/ || $v[2]!~/^\d+$/ || $v[1]<1 || $v[2]<$v[1] ) { $self->throw("Invalid interval in $file: $line"); }
+        push @intervals,join("\t",@v[0..2]);
+    }
+    close($fh) or $self->throw("close failed: $file");
+    if ( !@intervals ) { $self->throw("No intervals in $file"); }
+    return \@intervals;
+}
+sub preprocess
+{
+    my ($self,$outfile) = @_;
+    my $picard = $$self{picard} || $$self{gatk};
+    my $extra = $self->options('PreprocessIntervals');
+    $extra .= " -XL $$self{exclude_intervals}" if defined($$self{exclude_intervals});
+    $self->cmd("$picard BedToIntervalList -SD $$self{fa_ref} -I $$self{baits} -O $$self{outdir}/baits.interval_list");
+    $self->cmd("$$self{gatk} PreprocessIntervals -R $$self{fa_ref} -L $$self{outdir}/baits.interval_list --bin-length 0 --padding $$self{padding} -imr OVERLAPPING_ONLY $extra -O $outfile.part.interval_list");
+    $self->intervals("$outfile.part.interval_list");
+    rename("$outfile.part.interval_list",$outfile) or $self->throw("rename $outfile: $!");
+}
+sub annotate
+{
+    my ($self,$outfile,$intervals) = @_;
+    if ( defined($$self{bed_annots}) ) { $self->cmd("cp $$self{bed_annots} $outfile.part"); }
+    else
+    {
+        my $extra = $self->options('AnnotateIntervals');
+        $extra .= " --mappability-track $$self{mappability_track}" if defined($$self{mappability_track});
+        $extra .= " --segmental-duplication-track $$self{segmental_duplication_track}" if defined($$self{segmental_duplication_track});
+        $self->cmd("$$self{gatk} AnnotateIntervals -R $$self{fa_ref} -L $intervals -imr OVERLAPPING_ONLY $extra -O $outfile.part");
+    }
+    $self->validate_table("$outfile.part",$intervals,undef,0);
+    rename("$outfile.part",$outfile) or $self->throw("rename $outfile: $!");
+}
+sub validate_table
+{
+    my ($self,$file,$interval_file,$sample,$counts) = @_;
+    my $expected = $self->intervals($interval_file);
+    my $fh;
+    if ( $file =~ /\.gz$/ ) { open($fh,'-|','gzip','-dc',$file) or $self->throw($!); }
+    else { open($fh,'<',$file) or $self->throw("$file: $!"); }
+    my ($header,$i,$total) = (0,0,0);
+    my %samples;
+    while (my $line=<$fh>)
+    {
+        if ( $line =~ /^\@/ )
+        {
+            $samples{$1}=1 if $line =~ /(?:^|\t)SM:([^\t\r\n]+)/;
+            next;
+        }
+        next if $line =~ /^#/ || $line =~ /^\s*$/;
+        chomp($line);
+        if ( !$header++ )
+        {
+            my $last = $counts ? 'COUNT' : 'GC_CONTENT';
+            if ( $line !~ /^CONTIG\tSTART\tEND\t\Q$last\E(?:\t|$)/ ) { $self->throw("Unexpected table header in $file: $line"); }
+            next;
+        }
+        my @v = split(/\t/,$line);
+        if ( $i>=@$expected || join("\t",@v[0..2]) ne $$expected[$i] ) { $self->throw("Interval order/content mismatch at row ".($i+1)." in $file"); }
+        if ( $counts )
+        {
+            if ( @v!=4 || $v[3]!~/^\d+$/ ) { $self->throw("Expected integer read counts in $file"); }
+            $total += $v[3];
+        }
+        elsif ( !defined($v[3]) || $v[3]!~/^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/ || $v[3]<0 || $v[3]>1 ) { $self->throw("Invalid GC annotation in $file"); }
+        $i++;
+    }
+    close($fh) or $self->throw("Reading $file failed");
+    if ( $i!=@$expected ) { $self->throw("Incomplete table: $file"); }
+    if ( $counts && (!$total || keys(%samples)!=1 || !exists($samples{$sample})) ) { $self->throw("Empty counts or sample identity mismatch in $file; expected $sample"); }
+}
+sub collect_counts
+{
+    my ($self,$outfile,$job,$intervals) = @_;
+    my $extra = $self->options('CollectReadCounts');
+    my $bam = $self->stage_alignment($outfile,$$job{aln});
+    $self->cmd("$$self{gatk} CollectReadCounts -R $$self{fa_ref} -L $intervals -imr OVERLAPPING_ONLY -I $bam --format TSV $extra -O $outfile.part.tsv");
+    $self->clean_alignment($bam,$$job{aln});
+    $self->validate_table("$outfile.part.tsv",$intervals,$$job{sample},1);
+    $self->cmd("gzip -c $outfile.part.tsv > $outfile.part && rm -f $outfile.part.tsv");
+    rename("$outfile.part",$outfile) or $self->throw("rename $outfile: $!");
+}
+
+sub unique_name
+{
+    my ($self,$names,$fname) = @_;
+    if ( $fname !~ m{([^/]+)\.(bam|cram)$}i ) { $self->throw("Expected BAM/CRAM: $fname"); }
+    my $name = $1;
+    if ( exists($$names{$name}) ) { $self->throw("Duplicate alignment basename: $name"); }
+    $$names{$name} = 1;
+    return $name;
+}
+sub batch_jobs
+{
+    my ($self,$jobs) = @_;
+    if ( !defined($$self{batch_lists}) || $$self{batch_lists} eq '-' ) { return [$jobs]; }
+    my %known = map { $$_{sample}=>$_ } @$jobs;
+    my (%assigned,@sets);
+    for my $list (split(/,/,$$self{batch_lists}))
+    {
+        my @batch;
+        for my $sample (split(/\n/,$self->read_text($list)))
+        {
+            $sample =~ s/\r$//;
+            next if $sample =~ /^\s*(?:#|$)/;
+            if ( !exists($known{$sample}) ) { $self->throw("Unknown sample $sample in $list"); }
+            if ( $assigned{$sample}++ ) { $self->throw("Sample $sample assigned more than once in batch lists"); }
+            push @batch,$known{$sample};
+        }
+        if ( !@batch ) { $self->throw("No samples in $list"); }
+        push @sets,\@batch;
+    }
+    my $excluded = @$jobs - keys(%assigned);
+    $self->warn("$excluded input samples are excluded by the batch lists\n") if $excluded;
+    return \@sets;
+}
+sub read_jobs
+{
+    my ($self) = @_;
+    open(my $fh,'<',$$self{bam_sample_sex}) or $self->throw("$$self{bam_sample_sex}: $!");
+    my (@jobs,%names,%samples);
+    while (my $line=<$fh>)
+    {
+        next if $line =~ /^\s*(?:#|$)/;
+        my @v = split(/\s+/,$line);
+        shift @v if @v && $v[0] eq '';
+        push @v,'U' if @v==2;
+        if ( @v!=3 || $v[1]!~/^[A-Za-z0-9][A-Za-z0-9_.-]*$/ || $v[2]!~/^[MFU]$/ ) { $self->throw("Expected BAM/CRAM, unique sample ID, optional sex M/F/U: $line"); }
+        if ( $samples{$v[1]}++ ) { $self->throw("Duplicate sample ID: $v[1]"); }
+        if ( !-r $v[0] && !defined($$self{iget}) ) { $self->throw("Cannot read alignment: $v[0]"); }
+        my $name = $self->unique_name(\%names,$v[0]);
+        push @jobs,{aln=>$v[0],sample=>$v[1],sex=>$v[2],bname=>$name,bedcov=>"$$self{outdir}/read-counts/$name.counts.tsv.gz"};
+    }
+    close($fh) or $self->throw($!);
+    if ( !@jobs ) { $self->throw("No input samples"); }
+    my $sets = $self->batch_jobs(\@jobs);
+    my (@batches,@selected);
+    for my $set (@$sets)
+    {
+        my $first_batch = @batches;
+        for (my $i=0; $i<@$set; $i+=$$self{nbatch})
+        {
+            my $end = $i+$$self{nbatch}-1;
+            $end = $#$set if $end>$#$set;
+            my @part = @$set[$i..$end];
+            if ( @part<$$self{min_batch} && @batches>$first_batch ) { push @{$batches[-1]},@part; }
+            else { push @batches,\@part; }
+        }
+    }
+    my $manifest = '';
+    for (my $i=0; $i<@batches; $i++)
+    {
+        if ( @{$batches[$i]}<$$self{min_batch} && !defined($$self{run_PCA}) ) { $self->throw("Technical cohort $i has ".scalar(@{$batches[$i]})." samples; require min_batch=$$self{min_batch}. Use a compatible larger cohort or a trained CASE model."); }
+        for my $job (@{$batches[$i]})
+        {
+            $$job{cnvs}="$$self{outdir}/$$self{project}/postprocess/vcf-segments/$$job{sample}.vcf.gz";
+            push @selected,$job;
+            $manifest .= join("\t",$i,@$job{qw(sex sample bname aln bedcov)})."\n";
+        }
+    }
+    $self->cmd("mkdir -p $$self{outdir}/$$self{project}");
+    my $file = "$$self{outdir}/$$self{project}/jobs.txt";
+    if ( -e $file && $self->read_text($file) ne $manifest ) { $self->throw("Sample order or batch membership changed; use a new output directory"); }
+    open($fh,'>',$file) or $self->throw($!);
+    print $fh $manifest;
+    close($fh) or $self->throw($!);
+    return (\@selected,\@batches);
+}
+sub create_ploidy_priors
+{
+    my ($self,$outfile,$intervals) = @_;
+    if ( -e $outfile ) { return; }
+    my %contigs = map { (split(/\t/,$_))[0]=>1 } @{$self->intervals($intervals)};
+    open(my $fh,'>',"$outfile.part") or $self->throw($!);
+    print $fh join("\t",qw(CONTIG_NAME PLOIDY_PRIOR_0 PLOIDY_PRIOR_1 PLOIDY_PRIOR_2 PLOIDY_PRIOR_3))."\n";
+    for my $chr (sort keys %contigs)
+    {
+        if ( $chr =~ /^(?:chr)?M(?:T)?$/ ) { $self->throw("Exclude mitochondrial intervals or provide a suitable ploidy_priors table"); }
+        my @prior = (0.01,0.01,0.97,0.01);
+        @prior = (0.01,0.49,0.49,0.01) if $chr =~ /^(?:chr)?X$/;
+        @prior = (0.50,0.50,0.00,0.00) if $chr =~ /^(?:chr)?Y$/;
+        print $fh join("\t",$chr,@prior)."\n";
+    }
+    close($fh) or $self->throw($!);
+    rename("$outfile.part",$outfile) or $self->throw($!);
+}
+sub sample_identity
+{
+    my ($self,$dir,$index,$sample) = @_;
+    my $name = $self->read_text("$dir/SAMPLE_$index/sample_name.txt");
+    $name =~ s/\s+$//;
+    if ( $name ne $sample ) { $self->throw("Sample-index mismatch in $dir: expected $sample at index $index, found $name"); }
+}
+sub ploidy
+{
+    my ($self,$outfile,$batch,$priors,$i) = @_;
+    my $dir = "$$self{outdir}/$$self{project}/batch.$i";
+    my @files = map { "--input $$_{bedcov}" } @$batch;
+    my $extra = $self->options('DetermineGermlineContigPloidy');
+    $self->run_python("$$self{gatk} DetermineGermlineContigPloidy -L $dir/filtered.interval_list -imr OVERLAPPING_ONLY ".join(' ',@files)." --contig-ploidy-priors $priors $extra --output $outfile.part --output-prefix ploidy","ploidy.$i");
+    open(my $qc,'>',"$outfile.part/ploidy-qc.tsv") or $self->throw($!);
+    print $qc "sample\tsex\tcontig\tploidy\tploidy_gq\texpected\n";
+    for (my $j=0; $j<@$batch; $j++)
+    {
+        my $job = $$batch[$j];
+        $self->sample_identity("$outfile.part/ploidy-calls",$j,$$job{sample});
+        my $file = "$outfile.part/ploidy-calls/SAMPLE_$j/contig_ploidy.tsv";
+        open(my $fh,'<',$file) or $self->throw("$file: $!");
+        my ($header,%seen);
+        while (my $line=<$fh>)
+        {
+            next if $line =~ /^(?:\@|#|\s*$)/;
+            if ( !$header++ )
+            {
+                if ( $line !~ /^CONTIG\tPLOIDY\tPLOIDY_GQ/ ) { $self->throw("Unexpected ploidy table header in $file"); }
+                next;
+            }
+            my ($chr,$cn,$gq) = split(/\s+/,$line);
+            if ( !defined($cn) || $cn!~/^\d+$/ ) { $self->throw("Invalid ploidy in $file"); }
+            if ( $seen{$chr}++ ) { $self->throw("Duplicate contig $chr in $file"); }
+            my $expected = '.';
+            $expected=2 if $chr =~ /^(?:chr)?(?:[1-9]|1[0-9]|2[0-2])$/;
+            $expected=$$job{sex} eq 'M' ? 1 : 2 if $chr =~ /^(?:chr)?X$/ && $$job{sex} ne 'U';
+            $expected=$$job{sex} eq 'M' ? 1 : 0 if $chr =~ /^(?:chr)?Y$/ && $$job{sex} ne 'U';
+            print $qc join("\t",$$job{sample},$$job{sex},$chr,$cn,$gq,$expected)."\n";
+            $self->warn("Ploidy QC: $$job{sample} $chr inferred $cn, expected $expected; inspect $outfile/ploidy-qc.tsv\n") if $expected ne '.' && $cn!=$expected;
+        }
+        close($fh) or $self->throw($!);
+        if ( !keys %seen ) { $self->throw("Empty ploidy calls in $file"); }
+    }
+    close($qc) or $self->throw($!);
+    rename("$outfile.part",$outfile) or $self->throw("rename $outfile: $!");
+}
+sub scatter
+{
+    my ($self,$outfile,$intervals) = @_;
+    if ( $$self{scatter_intervals} )
+    {
+        $self->cmd("$$self{gatk} IntervalListTools --INPUT $intervals --SUBDIVISION_MODE INTERVAL_COUNT --SCATTER_CONTENT $$self{scatter_intervals} --OUTPUT $outfile.part");
+    }
+    else
+    {
+        $self->cmd("mkdir -p $outfile.part/0 && cp $intervals $outfile.part/0/scattered.interval_list");
+    }
+    my @shards = $self->shards("$outfile.part");
+    $self->intervals($_) for @shards;
+    rename("$outfile.part",$outfile) or $self->throw("rename $outfile: $!");
+}
+sub shards
+{
+    my ($self,$dir) = @_;
+    my @shards = sort glob("$dir/*/scattered.interval_list");
+    if ( !@shards ) { $self->throw("No interval shards in $dir"); }
+    return @shards;
+}
+sub germline_cnv_caller
+{
+    my ($self,$outfile,$batch,$shard,$i,$j) = @_;
+    my $dir = "$$self{outdir}/$$self{project}/batch.$i";
+    my @files = map { "--input $$_{bedcov}" } @$batch;
+    my $extra = $self->options('GermlineCNVCaller');
+    $self->run_python("$$self{gatk} GermlineCNVCaller --run-mode COHORT -L $shard -imr OVERLAPPING_ONLY ".join(' ',@files)." --contig-ploidy-calls $dir/ploidy/ploidy-calls --annotated-intervals $$self{outdir}/baits.annotated.tsv $extra --output $dir/cnvs/$j.part --output-prefix cnvs","cnvs.$i.$j");
+    for (my $s=0; $s<@$batch; $s++) { $self->sample_identity("$dir/cnvs/$j.part/cnvs-calls",$s,$$batch[$s]{sample}); }
+    if ( !-s "$dir/cnvs/$j.part/cnvs-model/interval_list.tsv" ) { $self->throw("Missing fitted model intervals in $dir/cnvs/$j.part"); }
+    $self->cmd("tar -czf $outfile.part -C $dir/cnvs/$j.part .");
+    rename("$outfile.part",$outfile) or $self->throw($!);
+    $self->cmd("rm -rf $dir/cnvs/$j.part");
+}
+sub prepare_batch
+{
+    my ($self,$outfile,$indir,$nshards) = @_;
+    $self->cmd("mkdir -p $outfile.part");
+    for (my $j=0; $j<$nshards; $j++)
+    {
+        if ( !-s "$indir/$j.tgz" ) { $self->throw("Missing model/calls archive: $indir/$j.tgz"); }
+        $self->cmd("mkdir -p $outfile.part/$j && tar xzf $indir/$j.tgz -C $outfile.part/$j");
+    }
+    rename("$outfile.part",$outfile) or $self->throw($!);
+}
+sub allosomal_contigs
+{
+    my ($self) = @_;
+    my %contigs = map { (split(/\t/,$_))[0]=>1 } @{$self->intervals("$$self{outdir}/preprocessed.interval_list")};
+    return grep { /^(?:chr)?[XY]$/ } sort keys %contigs;
+}
+sub postprocess
+{
+    my ($self,$outfile,$job,$i,$j) = @_;
+    my $dir = "$$self{outdir}/$$self{project}/batch.$i";
+    my $out = "$$self{outdir}/$$self{project}/postprocess";
+    my @shards = $self->shards("$dir/scatter");
+    my @files;
+    for (my $s=0; $s<@shards; $s++)
+    {
+        $self->sample_identity("$dir/calls/$s/cnvs-calls",$j,$$job{sample});
+        push @files,"--model-shard-path $dir/calls/$s/cnvs-model --calls-shard-path $dir/calls/$s/cnvs-calls";
+    }
+    $self->sample_identity("$dir/ploidy/ploidy-calls",$j,$$job{sample});
+    my $allosomals = join(' ',map {"--allosomal-contig $_"} $self->allosomal_contigs());
+    my $extra = $self->options('PostprocessGermlineCNVCalls');
+    $self->run_python("$$self{gatk} PostprocessGermlineCNVCalls ".join(' ',@files)." --contig-ploidy-calls $dir/ploidy/ploidy-calls --sample-index $j --autosomal-ref-copy-number 2 $allosomals $extra --output-denoised-copy-ratios $out/copy-ratios/$$job{sample}.part.tsv.gz --output-genotyped-intervals $out/vcf-intervals/$$job{sample}.part.vcf.gz --output-genotyped-segments $out/vcf-segments/$$job{sample}.part.vcf.gz","postprocess.$i.$j");
+    for my $file ("$out/copy-ratios/$$job{sample}.part.tsv.gz","$out/vcf-intervals/$$job{sample}.part.vcf.gz","$out/vcf-segments/$$job{sample}.part.vcf.gz")
+    {
+        if ( !-s $file ) { $self->throw("Missing postprocessing output: $file"); }
+    }
+    $self->vcf_sample("$out/vcf-segments/$$job{sample}.part.vcf.gz",$$job{sample});
+    rename("$out/copy-ratios/$$job{sample}.part.tsv.gz","$out/copy-ratios/$$job{sample}.tsv.gz") or $self->throw($!);
+    rename("$out/vcf-intervals/$$job{sample}.part.vcf.gz","$out/vcf-intervals/$$job{sample}.vcf.gz") or $self->throw($!);
+    rename("$out/vcf-segments/$$job{sample}.part.vcf.gz",$outfile) or $self->throw($!);
+}
+sub vcf_sample
+{
+    my ($self,$file,$sample) = @_;
+    my @names = $self->cmd("$$self{bcftools} query -l $file");
+    chomp(@names);
+    if ( @names!=1 || $names[0] ne $sample ) { $self->throw("VCF sample mismatch in $file; expected $sample"); }
+}
+sub merge_cnvs
+{
+    my ($self,$outfile,$jobs) = @_;
+    open(my $txt,"| gzip -c > $outfile.part") or $self->throw($!);
+    open(my $qc,'>',"$outfile.qc.part") or $self->throw($!);
+    print $txt "#chr\tbeg\tend\tsample\ttype\tqual\n";
+    print $qc "sample\tDEL\tDUP\tbelow_min_qs\n";
+    for my $job (@$jobs)
+    {
+        $self->vcf_sample($$job{cnvs},$$job{sample});
+        my %n = (DEL=>0,DUP=>0,low=>0);
+        my $cmd = qq[$$self{bcftools} query -f '[%CHROM\\t%POS\\t%END\\t%SAMPLE\\t%ALT\\t%CN\\t%QS\\t%TGT\\t%GT\\n]' $$job{cnvs}];
+        open(my $in,"$cmd |") or $self->throw("$cmd: $!");
+        while (my $line=<$in>)
+        {
+            chomp($line);
+            my ($chr,$beg,$end,$sample,$alt,$cn,$qs,$gt,$numeric_gt) = split(/\t/,$line);
+            next if $alt eq '.';
+            if ( !defined($numeric_gt) || $sample ne $$job{sample} || $cn!~/^\d+$/ || $qs!~/^\d+(?:\.\d+)?$/ || $beg!~/^\d+$/ || $end!~/^\d+$/ || $end<$beg ) { $self->throw("Invalid CNV record: $line"); }
+            next if $numeric_gt =~ /^0(?:[\/|]0)*$/;
+            my $type;
+            if ( $alt eq '<DEL>' ) { $type='DEL'; }
+            elsif ( $alt eq '<DUP>' ) { $type='DUP'; }
+            elsif ( $gt =~ /<DEL>/ && $gt !~ /<DUP>/ ) { $type='DEL'; }
+            elsif ( $gt =~ /<DUP>/ && $gt !~ /<DEL>/ ) { $type='DUP'; }
+            elsif ( $gt =~ /^N(?:[\/|]N)*$/ ) { next; }
+            else { $self->throw("Ambiguous CNV alleles/genotype: $line"); }
+            if ( $qs<$$self{min_qs} ) { $n{low}++; next; }
+            print $txt join("\t",$chr,$beg,$end,$sample,$type,$qs)."\n";
+            $n{$type}++;
+        }
+        close($in) or $self->throw("close failed: $cmd");
+        print $qc join("\t",$$job{sample},@n{qw(DEL DUP low)})."\n";
+    }
+    close($txt) or $self->throw("close failed: gzip -c > $outfile.part");
+    close($qc) or $self->throw($!);
+    rename("$outfile.qc.part","$outfile.qc.tsv") or $self->throw($!);
+    rename("$outfile.part",$outfile) or $self->throw($!);
+}
+
+sub run_PCA
+{
+    my ($self,$outfile,$samples_list,$jobs) = @_;
+    my $dir = "$$self{outdir}/PCA";
+
+    # coverage matrix at selected probes for all samples
+    if ( !$self->is_finished("$dir/matrix.dat.gz") )
+    {
+        $self->cmd(qq[mkdir -p $dir]);
+        my @matrix = ();
+        for (my $i=0; $i<@$jobs; $i++)
+        {
+            my $job = $$jobs[$i];
+            my $cmd = qq[zless $$job{bedcov} | grep -v ^@ | tail -n +2 | $$self{annot_tsv} -s $$self{bed_pca} -c 1,2,3 -f pca];
+            print STDERR "$cmd\n";
+            open(my $fh,"$cmd |") or $self->throw("$cmd: $!");
+            my $j = 0;
+            while (my $line=<$fh>)
+            {
+                chomp($line);
+                my @col = split(/\t/,$line);
+                if ( $col[-1] ne 'pca' ) { next; }
+                if ( $i==0 ) { push @matrix,[]; }
+                push @{$matrix[$j]},$col[-2];
+                $j++;
+            }
+            close($fh) or $self->throw("close failed: $cmd");
+        }
+        open(my $fh,"| gzip -c > $dir/matrix.dat.gz.part") or $self->throw("gzip -c > $dir/matrix.dat.gz.part: $!");
+        for my $row (@matrix)
+        {
+            print $fh join("\t",@$row)."\n";
+        }
+        close($fh) or $self->throw("close failed: gzip -c > $dir/matrix.dat.gz.part");
+        rename("$dir/matrix.dat.gz.part","$dir/matrix.dat.gz") or $self->throw("rename $dir/matrix.dat.gz.part $dir/matrix.dat.gz: $!");
+    }
+
+    my @all_samples = ();
+    for my $job (@$jobs) { push @all_samples,$$job{sample}; }
+
+
+    for my $list (split(/,/,$samples_list))
+    {
+        my $bname = $list;
+        if ( $bname eq '-' )
+        {
+            $bname = 'pca.all';
+        }
+        else
+        {
+            $bname =~ s{^.*/}{};
+            $bname =~ s{\.txt$}{};
+            $bname =~ s{^samples\.}{};
+            $bname = "pca.$bname";
+        }
+   #     if ( $self->is_finished("$dir/$bname/done") ) { next; }
+        $self->run_PCA_set("$dir/$bname","$dir/matrix.dat.gz",$list,\@all_samples);
+        $self->cmd(qq[touch $dir/$bname/done]);
+    }
+    $self->cmd(qq[touch $outfile]);
+}
+
+sub run_PCA_set
+{
+    my ($self,$dir,$matrix,$samples_fname,$all_samples) = @_;
+    my $bname = $dir;
+    $bname =~ s{^.*/}{};
+    $bname =~ s/^pca\.//;
+    $self->cmd(qq[mkdir -p $dir]);
+    if ( $samples_fname eq '-' && !$self->is_finished("$dir/matrix.dat.gz") )
+    {
+        $self->cmd("cp $matrix $dir/matrix.dat.gz");
+    }
+    if ( $samples_fname ne '-' && !$self->is_finished("$dir/matrix.dat.gz") )
+    {
+        $self->cmd("cp $samples_fname $dir");
+
+        # subset matrix to include only the desired samples
+        my %keep = ();
+        open(my $in,"zless $samples_fname |") or $self->throw("zless $samples_fname: $!");
+        while (my $line=<$in>)
+        {
+            if ( $line=~/^#/ ) { next; }
+            chomp($line);
+            $keep{$line} = 1;
+        }
+        close($in) or $self->throw("close failed: zless $samples_fname");
+        my @keep = ();
+        for (my $i=0; $i<@$all_samples; $i++)
+        {
+            my $sample = $$all_samples[$i];
+            if ( $keep{$sample} ) { push @keep,$i; }
+        }
+
+        open(my $out,"| gzip -c > $dir/matrix.dat.gz.part") or $self->throw("zip -c > $dir/matrix.dat.gz.part: $!");
+        open($in,"zless $matrix |") or $self->throw("zless $matrix: $!");
+        while (my $line=<$in>)
+        {
+            if ( $line=~/^#/ ) { next; }
+            my @col = split(/\t/,$line);
+            chomp($col[-1]);
+            my @out = ();
+            for my $i (@keep)
+            {
+                push @out,$col[$i];
+            }
+            print $out join("\t",@out)."\n";
+        }
+        close($in) or $self->throw("close failed: zless $matrix");
+        close($out) or $self->throw("close failed: gzip -c > $dir/matrix.dat.gz.part");
+        rename("$dir/matrix.dat.gz.part","$dir/matrix.dat.gz") or $self->throw("rename $dir/matrix.dat.gz.part $dir/matrix.dat.gz: $!");
+        $matrix = "$dir/matrix.dat.gz";
+    }
+
+    open(my $fh,'>',"$dir/pca.r") or $self->throw("$dir/pca.r: $!");
+    print $fh qq[
+        # https://cmdlinetips.com/2019/04/introduction-to-pca-with-r-using-prcomp/
+        # https://www.statology.org/principal-components-analysis-in-r/
+        # https://www.tidyverse.org/blog/2020/08/taking-control-of-plot-scaling/
+        # https://stackoverflow.com/questions/71221048/difference-ggplot2-and-autoplot-after-prcomp
+        # summary(pca)
+
+        # export R_LIBS_USER=/nfs/users/nfs_p/pd3/R
+        # vr-wrapper ~/.vrw/r-4.3.1 R
+
+        library(fpc)
+        library(ggfortify)
+
+        # columns=samples, rows=probes
+        tab <- data.frame(data.table::fread("matrix.dat.gz"))
+        m <- t(tab)/apply(tab, 2, sum)  # median normalize
+        pca <- prcomp(m, rank=4)
+
+        vexpl  <- pca\$sdev^2/sum(pca\$sdev^2)
+        cvexpl <- cumsum(vexpl)
+        write.table(vexpl,file='var-explained.txt',sep="\t",col.names=FALSE,quote=FALSE)
+        write.table(cvexpl,file='var-explained.cumulative.txt',sep="\t",col.names=FALSE,quote=FALSE)
+        write.table(pca\$x[,1:2],file='pca1-2.txt',sep="\t",col.names=FALSE,quote=FALSE)
+        write.table(pca\$x[,2:3],file='pca2-3.txt',sep="\t",col.names=FALSE,quote=FALSE)
+        write.table(pca\$x[,3:4],file='pca3-4.txt',sep="\t",col.names=FALSE,quote=FALSE)
+
+        db <- dbscan(pca\$x[,1:2], eps = 0.001, MinPts = 5)
+        write.table(db\$cluster,file='clusters.txt',sep="\t",col.names=FALSE,quote=FALSE)
+
+        pdf("plot.$bname.pdf",onefile=TRUE,width=5,height=5)
+
+        df <- data.frame(x=c(1:10),y=head(vexpl,n=10))
+        plt <- ggplot(df,aes(x,y)) +
+            xlab("Principal Component") +
+            ylab("Variance Explained") +
+            theme_light(base_size=20) +
+            ylim(0, 1) +
+            geom_line() +
+            geom_point() +
+            ggtitle("$bname")
+        print(plt)
+
+        plt <- ggplot(pca,aes(PC1, PC2)) + geom_point(size = 2) + ggtitle("$bname")
+        print(plt)
+
+        #plt <- ggplot(pca,aes(PC1,PC2,color=factor(db\$cluster))) + geom_point(size = 2) + ggtitle("$bname")
+        #print(plt)
+
+        plt <- ggplot(pca,aes(PC2, PC3)) + geom_point(size = 2) + ggtitle("$bname")
+        print(plt)
+
+        plt <- ggplot(pca,aes(PC3, PC4)) + geom_point(size = 2) + ggtitle("$bname")
+        print(plt)
+
+        dev.off()
+    ];
+    close($fh) or $self->throw("close failed: $dir/pca.r");
+    $self->cmd(qq[cd $dir && $$self{rscript} pca.r]);
+    $self->cmd(qq[cd $dir && gzip pca*-*.txt]);
+}
+
+

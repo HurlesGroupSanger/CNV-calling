@@ -1,0 +1,632 @@
+#!/usr/bin/env perl
+#
+# Author: petr.danecek@sanger
+#
+# Collect depth profiles for multiple CNV callers in one step, reading each alignment
+# only once. The callers use the profiles when given the `depth_dir` option.
+#
+
+use strict;
+use warnings;
+use Carp;
+
+my $runner = myRunner->new();
+$runner->run();
+
+exit;
+
+#--------------------------------
+
+package myRunner;
+use FindBin;
+use lib $FindBin::RealBin;
+use base qw(CNVRunner);
+use strict;
+use warnings;
+
+sub new
+{
+    my ($class,@args) = @_;
+    my $self = $class->SUPER::new(@args);
+
+    $$self{verbose}     = 1;
+    $$self{pipelines}   = 'clamms,convex,exomedepth,gatk,xhmm';
+    $$self{samtools}    = 'samtools';
+    $$self{gatk}        = 'gatk';
+    $$self{picard}      = undef;
+    $$self{iget}        = undef;
+    $$self{stage_dir}   = undef;
+    $$self{fa_ref}      = 'ref.fa';
+    $$self{baits}       = undef;
+    $$self{clamms_dir}  = $ENV{CLAMMS_DIR} || 'clamms';
+    $$self{clamms_regs} = "$$self{clamms_dir}/data/clamms_special_regions.hg19.bed";
+    $$self{mappability} = "$$self{clamms_dir}/ref/mappability.bed";
+    $$self{isize}       = 200;
+    $$self{padding}     = 250;
+    $$self{exclude_intervals} = undef;
+    $$self{tool_options} = {};
+    $$self{sex_cn_tolerance} = 0.3;
+    $$self{sex_mismatch}     = 'error';
+    $$self{limits}      = { memory=>5_000 };
+    $$self{_sampleconf} = q[
+
+        # Pipelines to generate the depth profiles for, can be also given via the -p command line option
+        pipelines => ']. $$self{pipelines} .q[',
+
+        samtools => ']. $$self{samtools} .q[',
+        gatk     => ']. $$self{gatk} .q[',
+
+        # undef uses GATK's bundled Picard tools
+        picard   => undef,
+
+        # If defined, fetch alignments from iRODS when not found locally
+        iget => undef,
+
+        # Where to put alignments fetched from iRODS. Variables are expanded on the compute node,
+        # e.g. '/local/scratch'. If not set, $TMPDIR is used or, if $TMPDIR is not set either, the
+        # output directory
+        stage_dir => undef,
+
+        # Reference sequence
+        fa_ref => ']. $$self{fa_ref} .q[',
+
+        # bait regions, can be also given via the -r command line option
+        baits => undef,
+
+        # The following settings must be identical to those used by the CNV callers, the
+        # callers check that the regions match before using the profiles.
+
+        # CLAMMS
+        clamms_dir  => ']. $$self{clamms_dir} .q[',
+        clamms_regs => ']. $$self{clamms_regs} .q[',
+        mappability => ']. $$self{mappability} .q[',
+        isize       => ]. $$self{isize} .q[,
+
+        # GATK gCNV
+        padding => ]. $$self{padding} .q[,
+        exclude_intervals => undef,
+        tool_options => {
+            PreprocessIntervals => '',
+            CollectReadCounts => '',
+        },
+
+        # Sex check: the copy numbers of chrX and chrY are estimated as twice the ratio of their mean bait
+        # depth to the mean autosomal bait depth, e.g. 1,1 in XY males, 2,0 in XX females, 2,1 in XXY. When
+        # a copy number is further than sex_cn_tolerance from an integer, the sample is considered uncertain.
+        # The sex is given by the presence of chrY. The results are written in sex-check.txt:
+        #   - MISMATCH  .. the sex given via -b does not match, the pipeline stops with an error, unless
+        #                  sex_mismatch is set to 'warn'. The sex can be corrected in the -b file and the
+        #                  pipeline rerun, the profiles are not recalculated.
+        #   - ANEUPLOIDY .. the sex matches, but the karyotype is not XX or XY, a warning only. Keep the
+        #                  sex as is so that the callers can detect the chrX aneuploidy.
+        #   - UNCERTAIN .. a warning only, e.g. a mosaic sample or no chrY baits and the chrX copy
+        #                  number other than 1 or 2
+        sex_cn_tolerance => ]. $$self{sex_cn_tolerance} .q[,
+        sex_mismatch     => ']. $$self{sex_mismatch} .q[',
+
+        # Farm limits of the per-sample jobs
+        limits => { memory=>5_000 },
+
+    ]."\n";
+
+    $$self{usage} .=
+        "About: Collect depth profiles for the CNV callers, reading each alignment once\n" .
+        "Usage: run-cnv-depth\n" .
+        "Options:\n" .
+        "   -b, --bam-sample-sex <file>     File with the list of bam/cram\\tsample[\\tsex]\n" .
+        "   -o, --outdir <dir>              Output directory\n" .
+        "   -p, --pipelines <list>          Comma-separated list of: clamms,convex,exomedepth,gatk,xhmm [$$self{pipelines}]\n" .
+        "   -r, --bait-regions <file>       BED file with bait regions\n" .
+        "\n";
+
+    return $self;
+}
+
+sub parse_args
+{
+    my ($self) = @_;
+    while (defined(my $arg=shift(@ARGV)))
+    {
+        if ( $arg eq '-b' or $arg eq '--bam-sample-sex' ) { $$self{bam_sample_sex}=shift(@ARGV); next; }
+        if ( $arg eq '-p' or $arg eq '--pipelines' ) { $$self{pipelines}=shift(@ARGV); next; }
+        if ( $arg eq '-r' or $arg eq '--bait-regions' ) { $$self{baits}=shift(@ARGV); next; }
+        if ( $arg eq '-o' or $arg eq '--outdir' ) { $$self{outdir}=shift(@ARGV); next; }
+        $self->throw();
+    }
+    if ( !exists($$self{outdir}) ) { $self->throw("Expected the -o option."); }
+    if ( !exists($$self{bam_sample_sex}) ) { $self->throw("Expected the -b option."); }
+    if ( !defined($$self{baits}) ) { $self->throw("Expected the -r option."); }
+
+    my %known = map { $_=>1 } qw(clamms convex exomedepth gatk xhmm);
+    for my $name (split(/,/,$$self{pipelines}))
+    {
+        if ( !exists($known{$name}) ) { $self->throw("Unknown pipeline: $name"); }
+        $$self{run}{$name} = 1;
+    }
+    if ( !scalar keys %{$$self{run}} ) { $self->throw("No pipelines given"); }
+    if ( $$self{sex_mismatch} ne 'error' && $$self{sex_mismatch} ne 'warn' ) { $self->throw("Expected 'error' or 'warn' for sex_mismatch: $$self{sex_mismatch}"); }
+
+    # Per-sample steps which require the alignment: [ method, job keys ]. The bedcov profile is
+    # always created, it is used by the sex check. A single bedcov pass serves clamms, convex,
+    # exomedepth and xhmm
+    $$self{steps} = [];
+    push @{$$self{steps}},['bedcov','bedcov',($$self{run}{clamms} ? 'clamms_raw' : ())];
+    if ( $$self{run}{clamms} ) { push @{$$self{steps}},['clamms_metrics','clamms_metrics']; }
+    if ( $$self{run}{gatk} ) { push @{$$self{steps}},['gatk_counts','gatk']; }
+
+    $$self{picard} = $$self{gatk} unless defined($$self{picard});
+    $ENV{CLAMMS_DIR} = $$self{clamms_dir};
+    $self->set_temp_dir($$self{outdir});
+}
+
+sub main
+{
+    my ($self) = @_;
+    $self->parse_args();
+    $self->save_config("config.txt");
+
+    my $jobs = $self->read_jobs();
+
+    # Prepare the regions in exactly the same way as the CNV callers do
+    $self->spawn('make_baits',"$$self{outdir}/baits.bed");
+    if ( $$self{run}{clamms} )
+    {
+        $self->clamms_resources();
+        $self->spawn('clamms_intervals',"$$self{clamms_targets}.intervals");
+        $self->spawn('clamms_windows',"$$self{wins}.bedcov");
+    }
+    if ( $$self{run}{xhmm} )
+    {
+        $self->spawn('make_interval_list',"$$self{outdir}/xhmm/baits.txt.interval_list");
+    }
+    if ( $$self{run}{gatk} )
+    {
+        $self->spawn('gatk_preprocess',"$$self{outdir}/gatk/preprocessed.interval_list");
+    }
+    $self->wait;
+
+    if ( $$self{run}{exomedepth} )
+    {
+        $self->spawn('run_cmd',"$$self{outdir}/exomedepth/baits.bed",qq[cp $$self{outdir}/baits.bed $$self{outdir}/exomedepth/baits.bed]);
+    }
+    if ( $$self{run}{convex} )
+    {
+        $self->spawn('run_cmd',"$$self{outdir}/convex/regions.txt",qq[zless $$self{baits} | sed 's,^chr,,i' > $$self{outdir}/convex/regions.txt.part && mv $$self{outdir}/convex/regions.txt.part $$self{outdir}/convex/regions.txt]);
+    }
+    $self->spawn('bedcov_regions',$self->bedcov_regions_file());
+    $self->wait;
+
+    # Read each alignment once and create all profiles. The done files are specific to the set of pipelines
+    # so that pipelines can be added later, the existing profiles are not recalculated
+    my $done = "$$self{outdir}/samples/".join(',',sort keys %{$$self{run}});
+    my %limits = $self->get_limits;
+    $self->set_limits(%{$$self{limits}}) unless !exists($$self{limits});
+    for my $job (@$jobs)
+    {
+        $self->spawn('sample_depth',"$done/$$job{bname}.done",$job);
+    }
+    $self->wait;
+    $self->reset_limits(%limits);
+
+    # Not guarded by a done file, the sex in the -b file can be corrected and the pipeline rerun
+    $self->sex_check($jobs,"$$self{outdir}/sex-check.txt");
+
+    $self->clean($$self{outdir});
+    $self->all_done;
+}
+sub clean
+{
+    my ($self,$outdir) = @_;
+    $self->SUPER::clean($outdir);
+}
+sub save_config
+{
+    my ($self,$name) = @_;
+    my $src = $$self{_config} ? $$self{_config} : undef;
+    my $dst = "$$self{outdir}/$name";
+    if ( -e $dst && (!defined($src) or (stat($src))[9] <= (stat($dst))[9]) ) { return; }
+    if ( !-d $$self{outdir} ) { $self->cmd("mkdir -p $$self{outdir}"); }
+    open(my $fh,'>',$dst) or $self->throw("$dst: $!");
+    my $about = $$self{_about};
+    $about =~ s/\n/\n# /g;
+    print $fh "# $about";
+    close($fh);
+    if ( defined $src ) { $self->cmd("cat $src >> $dst"); }
+}
+sub run_cmd
+{
+    my ($self,$outfile,$cmd) = @_;
+    $self->cmd($cmd);
+}
+
+sub unique_name
+{
+    my ($self,$names,$fname) = @_;
+    if ( !($fname=~m{([^/]+)\.[^\.]+$}) ) { $self->throw("Could not parse: $fname"); }
+    my $name = $1;
+    if ( exists($$names{$name}) ) { $self->throw("improve me: the basenames are not unique: $name\n"); }
+    $$names{$name} = $fname;
+    return $name;
+}
+
+# Returns a list of hashes with the following keys:
+#   - aln               .. full path to the alignment file (from the file provided via -b)
+#   - bname             .. bam file base name
+#   - sample            .. sample name
+#   - sex               .. optional, used by the sex check only
+#   - bedcov            .. outdir/bedcov/bname.gz, the baits, shared by convex, exomedepth and xhmm
+#   - xratio            .. outdir/sex/bname.txt, chrX and chrY to autosomal depth ratios
+#   - exomedepth        .. outdir/exomedepth/bedcov/bname.gz
+#   - convex            .. outdir/convex/depth/bname.depth.gz
+#   - clamms_metrics    .. outdir/clamms/metrics/bname.hs_metrics
+#   - clamms_stats      .. outdir/clamms/stats/bname.stats
+#   - clamms_raw        .. outdir/clamms/coverage/bname.bed.raw.gz, the CLAMMS windows from the same bedcov pass
+#   - clamms_coverage   .. outdir/clamms/coverage/bname.bed
+#   - xhmm              .. outdir/xhmm/depth/bname.depth
+#   - gatk              .. outdir/gatk/read-counts/bname.counts.tsv.gz
+#
+# The list of samples is written in outdir/samples.txt so that the callers can check the profiles
+# come from the same alignments.
+#
+sub read_jobs
+{
+    my ($self) = @_;
+    my $bnames = {};
+    my @jobs = ();
+    my $samples = '';
+    open(my $fh,'<',$$self{bam_sample_sex}) or $self->throw("$$self{bam_sample_sex}: $!");
+    while (my $line=<$fh>)
+    {
+        if ( $line=~/^\s*(?:#|$)/ ) { next; }
+        chomp($line);
+        my ($aln,$smpl,$sex) = split(/\s+/,$line);
+        if ( !defined($smpl) ) { $self->throw("Expected bam/cram\\tsample[\\tsex]: $line\n"); }
+        my $bname = $self->unique_name($bnames,$aln);
+        push @jobs,
+        {
+            aln             => $aln,
+            bname           => $bname,
+            sample          => $smpl,
+            sex             => $sex,
+            bedcov          => "$$self{outdir}/bedcov/$bname.gz",
+            xratio          => "$$self{outdir}/sex/$bname.txt",
+            exomedepth    => "$$self{outdir}/exomedepth/bedcov/$bname.gz",
+            convex          => "$$self{outdir}/convex/depth/$bname.depth.gz",
+            clamms_metrics  => "$$self{outdir}/clamms/metrics/$bname.hs_metrics",
+            clamms_stats    => "$$self{outdir}/clamms/stats/$bname.stats",
+            clamms_raw      => "$$self{outdir}/clamms/coverage/$bname.bed.raw.gz",
+            clamms_coverage => "$$self{outdir}/clamms/coverage/$bname.bed",
+            xhmm            => "$$self{outdir}/xhmm/depth/$bname.depth",
+            gatk            => "$$self{outdir}/gatk/read-counts/$bname.counts.tsv.gz",
+        };
+        $samples .= join("\t",$bname,$aln,$smpl,defined($sex) ? $sex : '.')."\n";
+    }
+    close($fh) or $self->throw("close failed: $$self{bam_sample_sex}");
+
+    # The sex can change, e.g. when corrected after the sex check, the profiles do not depend on it
+    my $file = "$$self{outdir}/samples.txt";
+    my $prev;
+    if ( -e $file )
+    {
+        open($fh,'<',$file) or $self->throw("$file: $!");
+        $prev = join('',<$fh>);
+        close($fh) or $self->throw("close failed: $file");
+        my ($old,$new) = ($prev,$samples);
+        $old =~ s/\t[^\t\n]*$//mg;
+        $new =~ s/\t[^\t\n]*$//mg;
+        if ( $old ne $new ) { $self->throw("The list of samples changed, use a new output directory: $file\n"); }
+    }
+    if ( !defined $prev or $prev ne $samples )
+    {
+        $self->cmd(qq[mkdir -p $$self{outdir}]);
+        open($fh,'>',"$file.part") or $self->throw("$file.part: $!");
+        print $fh $samples;
+        close($fh) or $self->throw("close failed: $file.part");
+        rename("$file.part",$file) or $self->throw("rename $file.part $file: $!");
+    }
+    return \@jobs;
+}
+
+sub ref_chr_prefix
+{
+    my ($self) = @_;
+    if ( !-r $$self{fa_ref} ) { $self->throw("Cannot read reference: $$self{fa_ref}"); }
+    my $line = `zless $$self{fa_ref} | head -1`;
+    if ( !defined($line) or $line !~ /^>/ ) { $self->throw("Expected a FASTA header in $$self{fa_ref}"); }
+    return $line=~/^>(chr)/i ? $1 : '';
+}
+
+# Baits with the chromosome naming of the reference, the order is preserved. This is the same
+# as convex's regions.bed and, with consistent naming, the same as exomedepth's baits.
+sub make_baits
+{
+    my ($self,$outfile) = @_;
+    my $prefix = $self->ref_chr_prefix();
+    $self->cmd(qq[zless $$self{baits} | sed 's,^chr,,i; s,^,$prefix,' > $outfile.part]);
+    rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
+}
+
+# All callers but GATK gCNV use the same bedcov pass and the same read filtering: samtools' default flag
+# filter (unmapped, secondary, QC fail, duplicate) and MAPQ>=30, as recommended by CLAMMS. The callers do
+# the same when computing the profiles themselves. The regions are the baits and, with clamms, the CLAMMS
+# windows, distinguished by the 4th column: 'b' for baits, 'w' for windows
+sub bedcov_regions_file
+{
+    my ($self) = @_;
+    return $$self{run}{clamms} ? "$$self{outdir}/bedcov/baits+wins.bed" : "$$self{outdir}/bedcov/baits.bed";
+}
+sub bedcov_regions
+{
+    my ($self,$outfile) = @_;
+    $self->cmd(qq[mkdir -p $$self{outdir}/bedcov]);
+    my $cmd = qq[awk 'BEGIN {OFS="\\t"} {print \$1,\$2,\$3,"b"}' $$self{outdir}/baits.bed];
+    if ( $$self{run}{clamms} ) { $cmd = qq[($cmd; awk 'BEGIN {OFS="\\t"} {print \$1,\$2,\$3,"w"}' $$self{wins}.bedcov)]; }
+    $self->cmd(qq[$cmd > $outfile.part]);
+    rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
+}
+sub bedcov
+{
+    my ($self,$outfile,$job,$bam) = @_;
+    my $regs = $self->bedcov_regions_file();
+    my $raw  = $$self{run}{clamms} ? $$job{clamms_raw} : '';
+    if ( $$self{run}{clamms} ) { $self->cmd(qq[mkdir -p $$self{outdir}/clamms/coverage]); }
+    $self->cmd(
+        qq[$$self{samtools} bedcov -c -Q 30 --reference $$self{fa_ref} $regs $bam | awk -v baits=$outfile.part -v wins=$raw.part 'BEGIN {OFS="\\t"}] .
+        qq[ \$4=="b" {print \$1,\$2,\$3,\$5,\$6 | "gzip -c > " baits}] .
+        qq[ \$4=="w" {sub(/^chr/,"",\$1); printf "%s\\t%d\\t%d\\t%.6g\\n",\$1,\$2,\$3,\$5/(\$3-\$2) | "gzip -c > " wins}'] );
+    if ( $$self{run}{clamms} ) { rename("$raw.part",$raw) or $self->throw("rename $raw.part $raw: $!"); }
+    rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
+}
+
+# Same as `samtools bedcov -c -Q 30 $baits | awk '{print $1,$2,$3,$NF}'` in run-exomedepth
+sub exomedepth_depth
+{
+    my ($self,$outfile,$job) = @_;
+    $self->cmd(qq[mkdir -p $$self{outdir}/exomedepth/bedcov]);
+    $self->cmd(qq[zless $$job{bedcov} | awk 'BEGIN {OFS="\\t"} {print \$1,\$2,\$3,\$NF}' | gzip -c > $outfile.part]);
+    rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
+}
+
+# Same as the aln_depth_profile in run-convex
+sub convex_depth
+{
+    my ($self,$outfile,$job) = @_;
+    $self->cmd(qq[mkdir -p $$self{outdir}/convex/depth]);
+    $self->cmd(qq[zless $$job{bedcov} | awk 'BEGIN {OFS="\\t"} {sub(/^[Cc][Hh][Rr]/,"",\$1); if (\$1!~/^[0-9XYMT]+\$/) next; len=\$3-\$2; n+=\$NF; printf "%s\\t%d\\t%d\\t%d\\t%.2f\\n",\$1,\$2,\$3,\$NF,(len>0?\$(NF-1)/len:0)} END {if (!n) {print "No reads found" > "/dev/stderr"; exit 1}}' | gzip -c > $outfile.part]);
+    rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
+}
+
+sub sample_depth
+{
+    my ($self,$outfile,$job) = @_;
+    my $bam;
+    for my $step (@{$$self{steps}})
+    {
+        my ($func,@keys) = @$step;
+        if ( !grep { !-s $$job{$_} } @keys ) { next; }
+        if ( !defined $bam ) { $bam = $self->stage_alignment($outfile,$$job{aln}); }
+        $self->$func($$job{$keys[0]},$job,$bam);
+    }
+    if ( defined $bam ) { $self->clean_alignment($bam,$$job{aln}); }
+
+    # These are derived from the shared bedcov profile and do not need the alignment
+    if ( $$self{run}{exomedepth} && !-s $$job{exomedepth} ) { $self->exomedepth_depth($$job{exomedepth},$job); }
+    if ( $$self{run}{convex} && !-s $$job{convex} ) { $self->convex_depth($$job{convex},$job); }
+    if ( $$self{run}{clamms} && !-s $$job{clamms_coverage} ) { $self->clamms_coverage($$job{clamms_coverage},$job); }
+    if ( $$self{run}{xhmm} && !-s $$job{xhmm} ) { $self->xhmm_depth($$job{xhmm},$job); }
+    if ( !-s $$job{xratio} ) { $self->xratio($$job{xratio},$job); }
+
+    $self->cmd(qq[touch $outfile]);
+}
+
+# Mean depth of chrX and chrY baits relative to the mean depth of autosomal baits. The output
+# is a single line with two columns: chrX ratio, chrY ratio (NA if there are no chrY baits)
+sub xratio
+{
+    my ($self,$outfile,$job) = @_;
+    $self->cmd(qq[mkdir -p $$self{outdir}/sex]);
+    $self->cmd(qq[zless $$job{bedcov} | awk '{sub(/^[Cc][Hh][Rr]/,"",\$1); len=\$3-\$2; if (\$1=="X") {xd+=\$4; xl+=len} else if (\$1=="Y") {yd+=\$4; yl+=len} else if (\$1~/^[0-9]+\$/) {ad+=\$4; al+=len}} END {if (!ad || !xl) {print "No autosomal or chrX depth" > "/dev/stderr"; exit 1} a=ad/al; printf "%.4f\\t%s\\n",xd/xl/a,(yl ? sprintf("%.4f",yd/yl/a) : "NA")}' > $outfile.part]);
+    rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
+}
+
+# Infer sex and karyotype from the chrX and chrY depth ratios and compare with the sex given via -b.
+# The output columns are
+#   sample, bname, given sex, inferred sex (M, F, or U if uncertain), karyotype ('.' if uncertain),
+#   chrX copy number, chrY copy number (NA if there are no chrY baits),
+#   status (ok, MISMATCH, ANEUPLOIDY, UNCERTAIN, or '.' if the sex was not given and the karyotype is XX or XY)
+# Without chrY baits XXY cannot be distinguished from XX, nor X from XY, therefore samples with chrX copy
+# number not matching the given sex are reported as uncertain rather than a mismatch.
+sub sex_check
+{
+    my ($self,$jobs,$outfile) = @_;
+    my @mismatch = ();
+    my @warn = ();
+    my $tol = $$self{sex_cn_tolerance};
+    open(my $out,'>',"$outfile.part") or $self->throw("$outfile.part: $!");
+    print $out join("\t",'#sample','bname','given_sex','inferred_sex','karyotype','chrX_cn','chrY_cn','status')."\n";
+    for my $job (@$jobs)
+    {
+        open(my $fh,'<',$$job{xratio}) or $self->throw("$$job{xratio}: $!");
+        my $line = <$fh>;
+        close($fh) or $self->throw("close failed: $$job{xratio}");
+        if ( !defined $line ) { $self->throw("Empty file: $$job{xratio}"); }
+        chomp($line);
+        my ($xratio,$yratio) = split(/\t/,$line);
+
+        my $xcn = 2*$xratio;
+        my $nx  = int($xcn+0.5);
+        my $xok = abs($xcn-$nx) <= $tol && $nx>0 ? 1 : 0;
+        my ($ycn,$ny,$yok);
+        if ( $yratio ne 'NA' )
+        {
+            $ycn = 2*$yratio;
+            $ny  = int($ycn+0.5);
+            $yok = abs($ycn-$ny) <= $tol ? 1 : 0;
+        }
+
+        my $inferred  = 'U';
+        my $karyotype = '.';
+        if ( defined $ycn )
+        {
+            if ( $yok ) { $inferred = $ny ? 'M' : 'F'; }
+            if ( $xok && $yok ) { $karyotype = ('X' x $nx) . ('Y' x $ny); }
+        }
+        elsif ( $xok && $nx==1 ) { $inferred = 'M'; }
+        elsif ( $xok && $nx==2 ) { $inferred = 'F'; }
+
+        my $given  = defined($$job{sex}) ? uc($$job{sex}) : '.';
+        if ( $given ne 'M' && $given ne 'F' ) { $given = '.'; }
+        my $status = '.';
+        my $desc   = "$$job{sample} (given sex $given, chrX cn ".sprintf("%.2f",$xcn).", chrY cn ".(defined $ycn ? sprintf("%.2f",$ycn) : 'NA').")";
+        if ( defined $ycn && $inferred ne 'U' && $given ne '.' && $inferred ne $given )
+        {
+            $status = 'MISMATCH';
+            push @mismatch,$desc;
+        }
+        elsif ( $karyotype ne '.' && $karyotype ne 'XX' && $karyotype ne 'XY' )
+        {
+            $status = 'ANEUPLOIDY';
+            push @warn,"$desc .. $karyotype";
+        }
+        elsif ( $given ne '.' && ($inferred eq 'U' or $inferred ne $given or (defined $ycn && $karyotype eq '.')) )
+        {
+            $status = 'UNCERTAIN';
+            push @warn,"$desc .. uncertain";
+        }
+        elsif ( $given ne '.' ) { $status = 'ok'; }
+        print $out join("\t",$$job{sample},$$job{bname},$given,$inferred,$karyotype,sprintf("%.2f",$xcn),defined $ycn ? sprintf("%.2f",$ycn) : 'NA',$status)."\n";
+    }
+    close($out) or $self->throw("close failed: $outfile.part");
+    rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
+
+    if ( @warn )
+    {
+        $self->warn("Unusual chrX/chrY copy numbers in ".scalar @warn." sample(s), keep the sex given by chrY so that the callers can detect chrX aneuploidies, see $outfile:\n\t".join("\n\t",@warn)."\n");
+    }
+    if ( !@mismatch ) { return; }
+    my $msg = "The sex given via -b does not match chrY in ".scalar @mismatch." sample(s), see $outfile:\n\t".join("\n\t",@mismatch)."\n";
+    if ( $$self{sex_mismatch} eq 'error' ) { $self->throw($msg . "Correct the -b file and rerun, or set sex_mismatch to 'warn'.\n"); }
+    $self->warn($msg);
+}
+
+# CLAMMS: the same as fix_resource_chr_naming in run-clamms, all resources must have the same
+# chr naming convention and the same order of chromosomes
+sub clamms_resources
+{
+    my ($self) = @_;
+    $self->cmd(qq[mkdir -p $$self{outdir}/clamms/ref]);
+    $$self{clamms_targets}     = $self->clamms_chr_naming($$self{baits},"$$self{outdir}/clamms/ref/targets.bed");
+    $$self{clamms_mappability} = $self->clamms_chr_naming($$self{mappability},"$$self{outdir}/clamms/ref/mappability.bed");
+    $$self{clamms_regions}     = $self->clamms_chr_naming($$self{clamms_regs},"$$self{outdir}/clamms/ref/clamms_regs.bed");
+    $$self{wins} = "$$self{outdir}/clamms/baits.wins";
+}
+sub clamms_chr_naming
+{
+    my ($self,$src,$dst) = @_;
+    if ( $self->is_finished($dst) ) { return $dst; }
+    my $ref_has_chr = $self->ref_chr_prefix() ne '' ? 1 : 0;
+    my $line = `zless $src | head -1`;
+    my $has_chr = $line=~/^chr/i ? 1 : 0;
+    my $expr = '';
+    if ( $ref_has_chr != $has_chr )
+    {
+        $expr = $ref_has_chr ? 's,^,chr,' : 's,^chr,,';
+        $expr = qq[ | sed '$expr' ];
+    }
+    $self->cmd(qq[zless $src $expr | sort -k1,1d -k2,2n -k3,3n > $dst.part && mv $dst.part $dst]);
+    return $dst;
+}
+sub clamms_intervals
+{
+    my ($self,$outfile) = @_;
+    $self->cmd(qq[$$self{picard} BedToIntervalList -I $$self{clamms_targets} -SD $$self{fa_ref} -O $outfile.part]);
+    rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
+}
+sub clamms_windows
+{
+    my ($self,$outfile) = @_;
+    $self->cmd(qq[/bin/bash -o pipefail $$self{clamms_dir}/annotate_windows.sh $$self{clamms_targets} $$self{fa_ref} $$self{clamms_mappability} $$self{isize} $$self{clamms_regions} > $outfile.part]);
+    if ( !-s "$outfile.part" ) { $self->throw("Window annotation produced no windows: $outfile.part"); }
+    # Preserve reference naming for bedcov, and use unprefixed names for CLAMMS.
+    $self->cmd(qq[sed 's,chr,,g' $outfile.part > $$self{wins}.part]);
+    rename("$$self{wins}.part",$$self{wins}) or $self->throw("rename $$self{wins}.part $$self{wins}: $!");
+    rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
+}
+sub clamms_metrics
+{
+    my ($self,$outfile,$job,$bam) = @_;
+    $self->cmd(qq[mkdir -p $$self{outdir}/clamms/metrics $$self{outdir}/clamms/stats]);
+    $self->cmd(qq[$$self{picard} CollectHsMetrics -VALIDATION_STRINGENCY SILENT -R $$self{fa_ref} -I $bam -O $outfile.part -BI $$self{clamms_targets}.intervals -TI $$self{clamms_targets}.intervals]);
+
+    $self->cmd("$$self{samtools} stats --reference $$self{fa_ref} $bam > $$job{clamms_stats}.part");
+    rename("$$job{clamms_stats}.part",$$job{clamms_stats}) or $self->throw("rename $$job{clamms_stats}.part $$job{clamms_stats}: $!");
+
+    rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
+}
+# The same as the coverage in run-clamms, the raw window depth comes from the shared bedcov pass
+sub clamms_coverage
+{
+    my ($self,$outfile,$job) = @_;
+    $self->cmd(qq[zless $$job{clamms_raw} > $outfile.raw]);
+    $self->cmd(qq[$$self{clamms_dir}/normalize_coverage $outfile.raw $$self{wins} | sed 's,^chr,,' > $outfile.part]);
+    unlink("$outfile.raw");
+    rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
+}
+
+# XHMM: the same as in run-xhmm
+sub make_interval_list
+{
+    my ($self,$outfile) = @_;
+    $self->cmd(qq[$$self{picard} BedToIntervalList -I $$self{baits} -SD $$self{fa_ref} -O $outfile.part]);
+    rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
+}
+# The same as the depth in run-xhmm. The bait depths from the shared bedcov profile are put in the
+# order of the interval list, which is how run-xhmm runs bedcov
+sub xhmm_depth
+{
+    my ($self,$outfile,$job) = @_;
+    $self->cmd(qq[mkdir -p $$self{outdir}/xhmm/depth]);
+    $self->cmd(
+        qq[zless $$job{bedcov} | awk 'BEGIN {OFS="\\t"} FNR==NR {if (\$0~/^\@/) next; tgt[++n]=\$1"\\t"(\$2-1)"\\t"\$3; next} {dp[\$1"\\t"\$2"\\t"\$3]=\$4}] .
+        qq[ END {for (i=1; i<=n; i++) {if (!(tgt[i] in dp)) {print "No depth for "tgt[i] > "/dev/stderr"; exit 1} print tgt[i],dp[tgt[i]]}}' $$self{outdir}/xhmm/baits.txt.interval_list - | ] .
+        $self->xhmm_table($$job{sample}) .
+        qq[ > $outfile.part]);
+    rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
+}
+# Same as xhmm_table in run-xhmm: convert `chr,beg,end,depth_sum` to GATK DepthOfCoverage's sample_interval_summary,
+# of which `xhmm --mergeGATKdepths` uses the first column (the target) and the column SAMPLE_mean_cvg
+sub xhmm_table
+{
+    my ($self,$sample) = @_;
+    return
+        qq[awk -v smpl='$sample' 'BEGIN {OFS="\\t"; print "Target","total_coverage","average_coverage",smpl"_total_cvg",smpl"_mean_cvg"}] .
+        qq[ {len=\$3-\$2; tgt=\$1":"(\$2+1); if (len>1) tgt=tgt"-"\$3; mean=sprintf("%.2f",len>0?\$4/len:0); print tgt,\$4,mean,\$4,mean}'];
+}
+
+# GATK gCNV: the same as in run-gatk-cnv
+sub options
+{
+    my ($self,$tool) = @_;
+    my $options = $$self{tool_options}{$tool} || '';
+    if ( ref($options) ) { $self->throw("tool_options/$tool must be a command line string"); }
+    return $options;
+}
+sub gatk_preprocess
+{
+    my ($self,$outfile) = @_;
+    my $extra = $self->options('PreprocessIntervals');
+    $extra .= " -XL $$self{exclude_intervals}" if defined($$self{exclude_intervals});
+    $self->cmd("$$self{picard} BedToIntervalList -SD $$self{fa_ref} -I $$self{baits} -O $$self{outdir}/gatk/baits.interval_list");
+    $self->cmd("$$self{gatk} PreprocessIntervals -R $$self{fa_ref} -L $$self{outdir}/gatk/baits.interval_list --bin-length 0 --padding $$self{padding} -imr OVERLAPPING_ONLY $extra -O $outfile.part.interval_list");
+    rename("$outfile.part.interval_list",$outfile) or $self->throw("rename $outfile: $!");
+}
+sub gatk_counts
+{
+    my ($self,$outfile,$job,$bam) = @_;
+    $self->cmd(qq[mkdir -p $$self{outdir}/gatk/read-counts]);
+    my $extra = $self->options('CollectReadCounts');
+    $self->cmd("$$self{gatk} CollectReadCounts -R $$self{fa_ref} -L $$self{outdir}/gatk/preprocessed.interval_list -imr OVERLAPPING_ONLY -I $bam --format TSV $extra -O $outfile.part.tsv");
+    $self->cmd("gzip -c $outfile.part.tsv > $outfile.part && rm -f $outfile.part.tsv");
+    rename("$outfile.part",$outfile) or $self->throw("rename $outfile: $!");
+}
+

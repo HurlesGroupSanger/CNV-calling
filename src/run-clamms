@@ -40,13 +40,15 @@ sub new
     $$self{fa_ref}      = 'hs37d5.fa';
     $$self{baits}       = undef;
     $$self{mappability} = "$$self{clamms_dir}/ref/mappability.bed";
+    $$self{depth_dir}   = undef;
     $$self{_sampleconf} = q[
 
         samtools => ']. $$self{samtools} .q[',
         picard   => ']. $$self{picard} .q[',
         rscript  => ']. $$self{rscript} .q[',
 
-        # If defined, fetch alignments from iRODS when not found locally
+        # If defined, fetch alignments from iRODS when not found locally. The alignments are fetched
+        # into $TMPDIR on the compute node, or into the output directory if $TMPDIR is not set
         iget => undef,
 
         # CLAMMS directory
@@ -80,6 +82,10 @@ sub new
         # Make insert size slightly bigger, for example, use 200 if the mean is ~150bp
         isize  => ]. $$self{isize} .q[,
 
+        # Output directory of run-cnv-depth with pre-computed depth profiles, can be also
+        # given via the -d command line option. Missing profiles are computed by this pipeline.
+        depth_dir => undef,
+
     ]."\n";
 
     $$self{usage} .=
@@ -87,6 +93,7 @@ sub new
         "Usage: run-clamms\n" .
         "Options:\n" .
         "   -b, --bam-sample-sex <file>     File with the list of bam/cram\\tsample\\tsex(M/F)\n" .
+        "   -d, --depth-dir <dir>           Pre-computed depth profiles, the output directory of run-cnv-depth\n" .
         "   -o, --outdir <dir>              Output directory\n" .
         "   -r, --bait-regions <file>       BED file with bait regions\n" .
         "\n";
@@ -100,6 +107,7 @@ sub parse_args
     while (defined(my $arg=shift(@ARGV)))
     {
         if ( $arg eq '-b' or $arg eq '--bam-sample-sex' ) { $$self{bam_sample_sex}=shift(@ARGV); next; }
+        if ( $arg eq '-d' or $arg eq '--depth-dir' ) { $$self{depth_dir}=shift(@ARGV); next; }
         if ( $arg eq '-r' or $arg eq '--bait-regions' ) { $$self{baits}=shift(@ARGV); next; }
         if ( $arg eq '-o' or $arg eq '--outdir' ) { $$self{outdir}=shift(@ARGV); next; }
         $self->throw();
@@ -129,6 +137,16 @@ sub main
     $self->spawn('make_intervals',"$$self{baits}.intervals",$$self{baits});
     $self->spawn('make_windows',"$$self{wins}.bedcov",$$self{baits});
     $self->wait;
+
+    if ( $self->init_depth_dir('clamms',"$$self{wins}.bedcov",'baits.wins.bedcov') )
+    {
+        for my $job (@$jobs)
+        {
+            $self->link_depth($$job{metrics},"metrics/$$job{bname}.hs_metrics",$job);
+            $self->link_depth($$job{stats},"stats/$$job{bname}.stats",$job);
+            $self->link_depth($$job{bedcov},"coverage/$$job{bname}.bed",$job);
+        }
+    }
 
     # Run metrics and coverage together, fetching each remote alignment once.
     $self->set_limits(memory=>3_500);
