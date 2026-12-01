@@ -105,7 +105,7 @@ sub bed_to_interval_list_command
 sub make_interval_list
 {
     my ($self,$outfile) = @_;
-    $self->cmd($self->bed_to_interval_list_command($$self{baits},"$outfile.part"));
+    $self->cmd($self->bed_to_interval_list_command($$self{baits},"$outfile.part"),java_err_file=>"$outfile.java_log");
     rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
 }
 

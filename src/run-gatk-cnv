@@ -30,7 +30,7 @@ sub new
     my ($class,@args) = @_;
     my $self = $class->SUPER::new(@args);
     $$self{verbose}                     = 1;
-    $$self{gatk}                        = 'gatk';
+    $$self{gatk}                        = 'gatk --java-options "-Xmx500m"';
     $$self{picard}                      = undef;
     $$self{bcftools}                    = 'bcftools';
     $$self{samtools}                    = 'samtools';
@@ -56,8 +56,13 @@ sub new
     $$self{_sampleconf} = q[
         # Germline COHORT mode. Each technical cohort must use compatible
         # capture kits, library preparation and sequencing protocols.
-        gatk      => 'gatk',
+        gatk      => 'gatk --java-options "-Xmx500m"',
         picard    => undef,       # undef uses GATK's bundled Picard tools
+        java_heap_fraction => 0.9,
+        java_heap_reserve => 0,   # MB reserved outside the JVM heap
+        # Ploidy/calling/postprocessing also allocate memory in Python/native code.
+        python_java_heap_fraction => 0.25,
+        memstep => 2_000,         # extra job memory requested after a Java OOM
         bcftools  => 'bcftools',
         samtools  => 'samtools',   # used to index alignments fetched from iRODS
         fa_ref    => 'ref.fa',
@@ -176,7 +181,7 @@ sub run_python
     $self->cmd("mkdir -p $cache");
     local $ENV{THEANO_FLAGS} = join(',',grep {length} ($ENV{THEANO_FLAGS} || '',"base_compiledir=$cache"));
     local $ENV{PYTENSOR_FLAGS} = join(',',grep {length} ($ENV{PYTENSOR_FLAGS} || '',"base_compiledir=$cache"));
-    $self->cmd($cmd);
+    $self->cmd($cmd,java_err_file=>"$cache.java_log",java_heap_fraction=>($$self{python_java_heap_fraction} // 0.25));
     $self->cmd("rm -rf $cache");
 }
 
@@ -258,12 +263,17 @@ sub main
     my $root = "$$self{outdir}/$$self{project}";
     my $intervals = "$$self{outdir}/preprocessed.interval_list";
     my $annots = "$$self{outdir}/baits.annotated.tsv";
+    my %limits = $self->get_limits;
 
     # All counts and annotations refer to this one ordered set of intervals.
+    $self->stage_limits('PreprocessIntervals');
     $self->spawn('preprocess',$intervals);
     $self->wait;
+    $self->reset_limits(%limits);
+    $self->stage_limits('AnnotateIntervals');
     $self->spawn('annotate',$annots,$intervals);
     $self->wait;
+    $self->reset_limits(%limits);
     if ( $self->init_depth_dir('gatk',$intervals,'preprocessed.interval_list') )
     {
         for my $job (@$jobs) { $self->link_depth($$job{bedcov},"read-counts/$$job{bname}.counts.tsv.gz",$job); }
@@ -271,7 +281,7 @@ sub main
     $self->stage_limits('CollectReadCounts');
     for my $job (@$jobs) { $self->spawn('collect_counts',$$job{bedcov},$job,$intervals); }
     $self->wait;
-    $self->reset_limits();
+    $self->reset_limits(%limits);
     if ( defined($$self{run_PCA}) )
     {
         $self->spawn('run_PCA',"$$self{outdir}/PCA.done",$$self{run_PCA},$jobs);
@@ -281,6 +291,7 @@ sub main
 
     my $priors = $$self{ploidy_priors} || "$$self{outdir}/ploidy-priors.txt";
     if ( !defined($$self{ploidy_priors}) ) { $self->create_ploidy_priors($priors,$intervals); }
+    $self->stage_limits('FilterIntervals');
     for (my $i=0; $i<@$batches; $i++)
     {
         my $dir = "$root/batch.$i";
@@ -292,12 +303,15 @@ sub main
         $self->spawn('run_intervals',"$dir/filtered.interval_list",$cmd,"$dir/filtered.part.interval_list");
     }
     $self->wait;
+    $self->reset_limits(%limits);
     $self->stage_limits('DetermineGermlineContigPloidy');
     for (my $i=0; $i<@$batches; $i++) { $self->spawn('ploidy',"$root/batch.$i/ploidy",$$batches[$i],$priors,$i); }
     $self->wait;
-    $self->reset_limits();
+    $self->reset_limits(%limits);
+    $self->stage_limits('IntervalListTools');
     for (my $i=0; $i<@$batches; $i++) { $self->spawn('scatter',"$root/batch.$i/scatter","$root/batch.$i/filtered.interval_list"); }
     $self->wait;
+    $self->reset_limits(%limits);
 
     $self->stage_limits('GermlineCNVCaller');
     for (my $i=0; $i<@$batches; $i++)
@@ -309,7 +323,7 @@ sub main
         }
     }
     $self->wait;
-    $self->reset_limits();
+    $self->reset_limits(%limits);
 
     $self->stage_limits('PostprocessGermlineCNVCalls');
     $self->cmd("mkdir -p $root/postprocess/copy-ratios $root/postprocess/vcf-intervals $root/postprocess/vcf-segments");
@@ -328,7 +342,7 @@ sub main
         $self->wait;
         $self->cmd("touch $dir/postprocess.done && rm -rf $dir/calls");
     }
-    $self->reset_limits();
+    $self->reset_limits(%limits);
     $self->spawn('merge_cnvs',"$root/cnvs.txt.gz",$jobs);
     $self->wait;
     $self->clean($$self{outdir});
@@ -358,7 +372,7 @@ sub run_cmd
 sub run_intervals
 {
     my ($self,$outfile,$cmd,$part) = @_;
-    $self->cmd($cmd);
+    $self->cmd($cmd,java_err_file=>"$outfile.java_log");
     $self->intervals($part);
     rename($part,$outfile) or $self->throw("rename $outfile: $!");
 }
@@ -382,8 +396,8 @@ sub preprocess
 {
     my ($self,$outfile) = @_;
     my $intervals = "$$self{outdir}/baits.interval_list";
-    $self->cmd($self->bed_to_interval_list_command($$self{baits},$intervals));
-    $self->cmd($self->gatk_preprocess_command($intervals,"$outfile.part.interval_list"));
+    $self->cmd($self->bed_to_interval_list_command($$self{baits},$intervals),java_err_file=>"$intervals.java_log");
+    $self->cmd($self->gatk_preprocess_command($intervals,"$outfile.part.interval_list"),java_err_file=>"$outfile.java_log");
     $self->intervals("$outfile.part.interval_list");
     rename("$outfile.part.interval_list",$outfile) or $self->throw("rename $outfile: $!");
 }
@@ -396,7 +410,7 @@ sub annotate
         my $extra = $self->options('AnnotateIntervals');
         $extra .= " --mappability-track $$self{mappability_track}" if defined($$self{mappability_track});
         $extra .= " --segmental-duplication-track $$self{segmental_duplication_track}" if defined($$self{segmental_duplication_track});
-        $self->cmd("$$self{gatk} AnnotateIntervals -R $$self{fa_ref} -L $intervals -imr OVERLAPPING_ONLY $extra -O $outfile.part");
+        $self->cmd("$$self{gatk} AnnotateIntervals -R $$self{fa_ref} -L $intervals -imr OVERLAPPING_ONLY $extra -O $outfile.part",java_err_file=>"$outfile.java_log");
     }
     $self->validate_table("$outfile.part",$intervals,undef,0);
     rename("$outfile.part",$outfile) or $self->throw("rename $outfile: $!");
@@ -443,7 +457,7 @@ sub collect_counts
 {
     my ($self,$outfile,$job,$intervals) = @_;
     my $bam = $self->stage_alignment($outfile,$$job{aln});
-    $self->cmd($self->gatk_counts_command($intervals,$bam,"$outfile.part.tsv"));
+    $self->cmd($self->gatk_counts_command($intervals,$bam,"$outfile.part.tsv"),java_err_file=>"$outfile.java_log");
     $self->clean_alignment($bam,$$job{aln});
     $self->validate_table("$outfile.part.tsv",$intervals,$$job{sample},1);
     $self->cmd("gzip -c $outfile.part.tsv > $outfile.part && rm -f $outfile.part.tsv");
@@ -605,7 +619,7 @@ sub scatter
     my ($self,$outfile,$intervals) = @_;
     if ( $$self{scatter_intervals} )
     {
-        $self->cmd("$$self{gatk} IntervalListTools --INPUT $intervals --SUBDIVISION_MODE INTERVAL_COUNT --SCATTER_CONTENT $$self{scatter_intervals} --OUTPUT $outfile.part");
+        $self->cmd("$$self{gatk} IntervalListTools --INPUT $intervals --SUBDIVISION_MODE INTERVAL_COUNT --SCATTER_CONTENT $$self{scatter_intervals} --OUTPUT $outfile.part",java_err_file=>"$outfile.java_log");
     }
     else
     {

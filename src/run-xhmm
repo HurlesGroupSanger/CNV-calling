@@ -33,8 +33,8 @@ sub new
     my $self = $class->SUPER::new(@args);
 
     $$self{verbose}     = 1;
-    $$self{gatk}        = 'java -Xms3000m -Xmx3000m -jar GenomeAnalysisTK.jar';
-    $$self{picard}      = 'java -Xms3000m -Xmx3000m -jar picard-3.0.0.jar';
+    $$self{gatk}        = 'gatk --java-options "-Xmx500m"';
+    $$self{picard}      = undef;
     $$self{xhmm}        = 'xhmm';
     $$self{xhmm_params} = 'params.txt';
     $$self{xhmm_r}      = 'R_functions';
@@ -48,7 +48,10 @@ sub new
     $$self{_sampleconf} = q[
 
         gatk     => ']. $$self{gatk} .q[',
-        picard   => ']. $$self{picard} .q[',
+        picard   => undef,    # use GATK's bundled Picard tools
+        java_heap_fraction => 0.9,
+        java_heap_reserve => 0,   # MB reserved outside the JVM heap
+        memstep => 2_000,         # extra job memory requested after a Java OOM
         xhmm     => ']. $$self{xhmm} .q[',
         xhmm_r   => ']. $$self{xhmm_r} .q[',
         xhmm_params => ']. $$self{xhmm_params} .q[',
@@ -128,14 +131,7 @@ sub main
     #       chr1:101-110                    # targets with gc < 0.1 or > 0.9
     #   assumes: numeric GC fraction in $4; no missing values
     my $outfile = "$$self{outdir}/gc.txt";
-    my $cmd =
-        qq[cp $$self{baits} $$self{outdir}/baits.bed] .
-        qq[ && $$self{gatk} AnnotateIntervals -L $$self{outdir}/baits.bed -R $$self{fa_ref} -imr OVERLAPPING_ONLY -O $outfile.part] .
-        qq[ && cat $outfile.part | grep -v ^@ | tail -n +2 | awk '{printf "%s:%s-%s\\t%s\\n",\$1,\$2,\$3,\$4}' > $outfile.partx] .
-        qq[ && cat $outfile.partx | awk '{if (\$2 < 0.1 || \$2 > 0.9) print \$1}' > $$self{outdir}/baits.extreme-gc.txt] .
-        qq[ && mv $outfile.partx $outfile] .
-        qq[ && rm -f $outfile.part];
-    $self->spawn('run_cmd',$outfile,$cmd);
+    $self->spawn('annotate_gc',$outfile);
     $self->wait;
 
     # Optional step, unfinished in this pipeline
@@ -167,7 +163,7 @@ sub main
     #   output (headerless TSV):
     #       chr1  100  110            # chr,beg0,end0 (end exclusive)
     #   assumes: no other headers/blank rows
-    $cmd = qq[awk 'BEGIN {OFS="\\t"} !/^\@/ {print \$1,\$2-1,\$3}' $$self{outdir}/baits.txt.interval_list > $$self{outdir}/baits.txt.bed.part && mv $$self{outdir}/baits.txt.bed.part $$self{outdir}/baits.txt.bed];
+    my $cmd = qq[awk 'BEGIN {OFS="\\t"} !/^\@/ {print \$1,\$2-1,\$3}' $$self{outdir}/baits.txt.interval_list > $$self{outdir}/baits.txt.bed.part && mv $$self{outdir}/baits.txt.bed.part $$self{outdir}/baits.txt.bed];
     $self->spawn('run_cmd',"$$self{outdir}/baits.txt.bed",$cmd);
     $self->wait;
 
@@ -213,6 +209,17 @@ sub run_cmd
 {
     my ($self,$outfile,$cmd) = @_;
     $self->cmd($cmd);
+}
+
+sub annotate_gc
+{
+    my ($self,$outfile) = @_;
+    $self->cmd(qq[cp $$self{baits} $$self{outdir}/baits.bed]);
+    $self->cmd(qq[$$self{gatk} AnnotateIntervals -L $$self{outdir}/baits.bed -R $$self{fa_ref} -imr OVERLAPPING_ONLY -O $outfile.part],java_err_file=>"$outfile.java_log");
+    $self->cmd(
+        qq[cat $outfile.part | grep -v ^@ | tail -n +2 | awk '{printf "%s:%s-%s\\t%s\\n",\$1,\$2,\$3,\$4}' > $outfile.partx] .
+        qq[ && cat $outfile.partx | awk '{if (\$2 < 0.1 || \$2 > 0.9) print \$1}' > $$self{outdir}/baits.extreme-gc.txt] .
+        qq[ && mv $outfile.partx $outfile && rm -f $outfile.part]);
 }
 
 # The mean depth of the baits. Previously calculated by GATK DepthOfCoverage, now by samtools bedcov with

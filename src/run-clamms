@@ -30,7 +30,7 @@ sub new
 
     $$self{verbose}     = 1;
     $$self{samtools}    = 'samtools';
-    $$self{picard}      = 'java -Xms3000m -Xmx3000m -jar picard.jar';
+    $$self{picard}      = 'gatk --java-options "-Xmx500m"';
     $$self{rscript}     = 'Rscript';
     $$self{iget}        = undef;
     $$self{isize}       = 200;
@@ -45,6 +45,10 @@ sub new
 
         samtools => ']. $$self{samtools} .q[',
         picard   => ']. $$self{picard} .q[',
+
+        java_heap_fraction => 0.9,
+        java_heap_reserve => 0,   # MB reserved outside the JVM heap
+        memstep => 2_000,         # extra job memory requested after a Java OOM
         rscript  => ']. $$self{rscript} .q[',
 
         # If defined, fetch alignments from iRODS when not found locally. The alignments are fetched
@@ -250,8 +254,6 @@ sub make_intervals
 {
     my ($self,$outfile,$baits) = @_;
     $self->cmd($self->bed_to_interval_list_command($$self{baits},"$outfile.part"),java_err_file=>"$outfile.java_log");
-    unlink("$outfile.java_log");
-    unlink("$outfile.java_log.prev");
     rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
 }
 sub make_windows
@@ -297,8 +299,6 @@ sub hs_metrics
     my $staged = !defined($bam);
     if ( $staged ) { $bam = $self->stage_alignment($outfile,$$job{aln}); }
     $self->cmd($self->hs_metrics_command("$$self{baits}.intervals",$bam,"$outfile.part"),java_err_file=>"$outfile.java_log");
-    unlink("$outfile.java_log");
-    unlink("$outfile.java_log.prev");
 
     $self->cmd($self->alignment_stats_command($bam,"$$job{stats}.part"));
     rename("$$job{stats}.part",$$job{stats}) or $self->throw("rename $$job{stats}.part $$job{stats}: $!");

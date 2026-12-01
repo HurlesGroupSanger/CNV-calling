@@ -32,7 +32,7 @@ sub new
     $$self{verbose}     = 1;
     $$self{pipelines}   = 'clamms,convex,exomedepth,gatk,xhmm';
     $$self{samtools}    = 'samtools';
-    $$self{gatk}        = 'gatk';
+    $$self{gatk}        = 'gatk --java-options "-Xmx500m"';
     $$self{picard}      = undef;
     $$self{iget}        = undef;
     $$self{stage_dir}   = undef;
@@ -58,6 +58,11 @@ sub new
 
         # undef uses GATK's bundled Picard tools
         picard   => undef,
+
+        # JVM heap = job memory * fraction - reserve (MB); explicit -Xmx is a minimum.
+        java_heap_fraction => 0.9,
+        java_heap_reserve => 0,
+        memstep => 2_000,     # extra job memory requested after a Java OOM
 
         # If defined, fetch alignments from iRODS when not found locally
         iget => undef,
@@ -533,7 +538,7 @@ sub clamms_resources
 sub clamms_intervals
 {
     my ($self,$outfile) = @_;
-    $self->cmd($self->bed_to_interval_list_command($$self{clamms_targets},"$outfile.part"));
+    $self->cmd($self->bed_to_interval_list_command($$self{clamms_targets},"$outfile.part"),java_err_file=>"$outfile.java_log");
     rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
 }
 sub clamms_windows
@@ -545,7 +550,7 @@ sub clamms_metrics
 {
     my ($self,$outfile,$job,$bam) = @_;
     $self->cmd(qq[mkdir -p $$self{outdir}/clamms/metrics $$self{outdir}/clamms/stats]);
-    $self->cmd($self->hs_metrics_command("$$self{clamms_targets}.intervals",$bam,"$outfile.part"));
+    $self->cmd($self->hs_metrics_command("$$self{clamms_targets}.intervals",$bam,"$outfile.part"),java_err_file=>"$outfile.java_log");
 
     $self->cmd($self->alignment_stats_command($bam,"$$job{clamms_stats}.part"));
     rename("$$job{clamms_stats}.part",$$job{clamms_stats}) or $self->throw("rename $$job{clamms_stats}.part $$job{clamms_stats}: $!");
@@ -590,15 +595,15 @@ sub gatk_preprocess
 {
     my ($self,$outfile) = @_;
     my $intervals = "$$self{outdir}/gatk/baits.interval_list";
-    $self->cmd($self->bed_to_interval_list_command($$self{baits},$intervals));
-    $self->cmd($self->gatk_preprocess_command($intervals,"$outfile.part.interval_list"));
+    $self->cmd($self->bed_to_interval_list_command($$self{baits},$intervals),java_err_file=>"$intervals.java_log");
+    $self->cmd($self->gatk_preprocess_command($intervals,"$outfile.part.interval_list"),java_err_file=>"$outfile.java_log");
     rename("$outfile.part.interval_list",$outfile) or $self->throw("rename $outfile: $!");
 }
 sub gatk_counts
 {
     my ($self,$outfile,$job,$bam) = @_;
     $self->cmd(qq[mkdir -p $$self{outdir}/gatk/read-counts]);
-    $self->cmd($self->gatk_counts_command("$$self{outdir}/gatk/preprocessed.interval_list",$bam,"$outfile.part.tsv"));
+    $self->cmd($self->gatk_counts_command("$$self{outdir}/gatk/preprocessed.interval_list",$bam,"$outfile.part.tsv"),java_err_file=>"$outfile.java_log");
     $self->cmd("gzip -c $outfile.part.tsv > $outfile.part && rm -f $outfile.part.tsv");
     rename("$outfile.part",$outfile) or $self->throw("rename $outfile: $!");
 }
