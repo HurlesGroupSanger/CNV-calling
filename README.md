@@ -11,16 +11,14 @@ Suggested usage:
    . install_dir/setenv.sh
    ```
 
-2. Optionally, collect the depth profiles for all CNV callers in one step. Each alignment
-   is processed by a single job; when fetched from iRODS, it is fetched only once, into `$TMPDIR`
-   on the compute node (or `stage_dir`), and deleted as soon as the profiles are collected. Use `-p` to select
-   the callers, e.g. `-p clamms,xhmm`. The resources in the config (reference, CLAMMS
-   mappability, GATK padding, etc.) must be the same as in the callers' configs.
+2. Optionally, collect the depth profiles for all CNV callers in one step, so that:
+   - each alignment is processed by a single job
+   - when fetched from iRODS, it is fetched only once and deleted as soon as the profiles are collected
+   - CLAMMS, CoNVex, ExomeDepth and XHMM use a single `samtools bedcov` pass with the same read
+   filtering: unmapped, secondary, QC-fail and duplicate reads, reads with MAPQ<30 are
+   excluded
+   - GATK gCNV uses its own CollectReadCounts
 
-   CLAMMS, CoNVex, ExomeDepth and XHMM use a single `samtools bedcov` pass with the same read
-   filtering: unmapped, secondary, QC-fail and duplicate reads, and reads with MAPQ<30 are
-   excluded. GATK gCNV uses its own CollectReadCounts. The callers apply the same filtering
-   when computing the profiles themselves.
 
    ```
    run-cnv-depth +sampleconf > run-cnv-depth.conf
@@ -28,17 +26,9 @@ Suggested usage:
    run-cnv-depth +config run-cnv-depth.conf -o out.depth -b ref/bam-sample-sex.txt -p clamms,convex,exomedepth,gatk,xhmm
    ```
 
-   The collector also estimates chrX and chrY copy numbers from their depth relative to
-   autosomes and checks the sex given by `-b` against the presence of chrY, see
-   `out.depth/sex-check.txt`. A mismatch stops the pipeline with an error (set
-   `sex_mismatch => 'warn'` to continue). Correct the `-b` file and rerun, the profiles are
-   not recalculated. Sex chromosome aneuploidies (e.g. X, XXY, XXX) are reported as a
-   warning only; keep the sex as given by chrY so that the callers can detect them.
+3. Run the CNV callers.
 
-3. Run the CNV callers. In each config, set all commands and paths
-   to reference files and indexes, bait regions, etc. as appropriate.
-
-   With `-d out.depth` (or `depth_dir` in the config), the callers use the pre-computed
+   With `-d out.depth`, the callers use the pre-computed
    depth profiles. They check that the profiles were created for the same regions and
    alignments, and compute any missing profiles themselves.
 
