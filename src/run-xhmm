@@ -143,10 +143,7 @@ sub main
     #      > ./low_complexity_targets.txt
 
     # Format bait regions as GATK's intervals, note the file name suffix is important (GATK 4.2.1.0)
-    $cmd =
-        qq[$$self{picard} BedToIntervalList -I $$self{baits} -SD $$self{fa_ref} -O $$self{outdir}/baits.txt.interval_list.part &&] .
-        qq[ mv $$self{outdir}/baits.txt.interval_list.part $$self{outdir}/baits.txt.interval_list];
-    $self->spawn('run_cmd',"$$self{outdir}/baits.txt.interval_list",$cmd);
+    $self->spawn('make_interval_list',"$$self{outdir}/baits.txt.interval_list");
     $self->wait;
 
     # The intervals as BED for samtools bedcov, in the same order
@@ -207,18 +204,9 @@ sub depth
     my ($self,$outfile,$job) = @_;
     my $bam = $self->stage_alignment($outfile,$$job{aln});
     $self->cmd(qq[mkdir -p $$self{outdir}/depth]);
-    $self->cmd(qq[$$self{samtools} bedcov -Q 30 --reference $$self{fa_ref} $$self{outdir}/baits.txt.bed $bam | ].$self->xhmm_table($$job{sample}).qq[ > $outfile.part]);
+    $self->cmd($self->bedcov_command("$$self{outdir}/baits.txt.bed",$bam).qq[ | ].$self->xhmm_table($$job{sample}).qq[ > $outfile.part]);
     $self->clean_alignment($bam,$$job{aln});
     rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
-}
-# Convert `chr,beg,end,depth_sum` to GATK DepthOfCoverage's sample_interval_summary, of which
-# `xhmm --mergeGATKdepths` uses the first column (the target) and the column SAMPLE_mean_cvg
-sub xhmm_table
-{
-    my ($self,$sample) = @_;
-    return
-        qq[awk -v smpl='$sample' 'BEGIN {OFS="\\t"; print "Target","total_coverage","average_coverage",smpl"_total_cvg",smpl"_mean_cvg"}] .
-        qq[ {len=\$3-\$2; tgt=\$1":"(\$2+1); if (len>1) tgt=tgt"-"\$3; mean=sprintf("%.2f",len>0?\$4/len:0); print tgt,\$4,mean,\$4,mean}'];
 }
 
 sub unique_name

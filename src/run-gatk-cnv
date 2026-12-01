@@ -168,13 +168,6 @@ sub parse_args
     $self->set_temp_dir($$self{outdir});
 }
 
-sub options
-{
-    my ($self,$tool) = @_;
-    my $options = $$self{tool_options}{$tool} || '';
-    if ( ref($options) ) { $self->throw("tool_options/$tool must be a command line string"); }
-    return $options;
-}
 
 sub run_python
 {
@@ -388,11 +381,9 @@ sub intervals
 sub preprocess
 {
     my ($self,$outfile) = @_;
-    my $picard = $$self{picard} || $$self{gatk};
-    my $extra = $self->options('PreprocessIntervals');
-    $extra .= " -XL $$self{exclude_intervals}" if defined($$self{exclude_intervals});
-    $self->cmd("$picard BedToIntervalList -SD $$self{fa_ref} -I $$self{baits} -O $$self{outdir}/baits.interval_list");
-    $self->cmd("$$self{gatk} PreprocessIntervals -R $$self{fa_ref} -L $$self{outdir}/baits.interval_list --bin-length 0 --padding $$self{padding} -imr OVERLAPPING_ONLY $extra -O $outfile.part.interval_list");
+    my $intervals = "$$self{outdir}/baits.interval_list";
+    $self->cmd($self->bed_to_interval_list_command($$self{baits},$intervals));
+    $self->cmd($self->gatk_preprocess_command($intervals,"$outfile.part.interval_list"));
     $self->intervals("$outfile.part.interval_list");
     rename("$outfile.part.interval_list",$outfile) or $self->throw("rename $outfile: $!");
 }
@@ -451,9 +442,8 @@ sub validate_table
 sub collect_counts
 {
     my ($self,$outfile,$job,$intervals) = @_;
-    my $extra = $self->options('CollectReadCounts');
     my $bam = $self->stage_alignment($outfile,$$job{aln});
-    $self->cmd("$$self{gatk} CollectReadCounts -R $$self{fa_ref} -L $intervals -imr OVERLAPPING_ONLY -I $bam --format TSV $extra -O $outfile.part.tsv");
+    $self->cmd($self->gatk_counts_command($intervals,$bam,"$outfile.part.tsv"));
     $self->clean_alignment($bam,$$job{aln});
     $self->validate_table("$outfile.part.tsv",$intervals,$$job{sample},1);
     $self->cmd("gzip -c $outfile.part.tsv > $outfile.part && rm -f $outfile.part.tsv");

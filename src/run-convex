@@ -151,21 +151,9 @@ sub main
 
     my $jobs = $self->read_jobs();
 
-    # Create a local version of baits, make sure they're without the 'chr' prefix, that's what convex requires
-    my $cmd =
-        qq[zless $$self{baits} | sed 's,^chr,,i' > $$self{regions}.part && ] .
-        qq[mv $$self{regions}.part $$self{regions}];
-    $self->spawn('run_cmd',$$self{regions},$cmd);
-    $self->wait;
-
-    # convention used by the fasta reference: chr1 vs 1
-    my $chr_prefix = '';
-    my $fst_line = (`head $$self{fa_ref}`)[0];
-    if ( $fst_line=~/^>(chr)/i ) { $chr_prefix = $1; }
-    $cmd =
-        qq[cat $$self{regions} | sed 's,^,$chr_prefix,' > $$self{regions_bed}.part && ] .
-        qq[mv $$self{regions_bed}.part $$self{regions_bed}];
-    $self->spawn('run_cmd',$$self{regions_bed},$cmd);
+    # CoNVex uses unprefixed regions; bedcov needs the reference's chr naming.
+    $self->spawn('make_convex_regions',$$self{regions});
+    $self->spawn('make_baits',$$self{regions_bed});
     $self->wait;
 
     # Calls UNAFold if 'features' key is not defined
@@ -297,12 +285,13 @@ sub read_jobs
 # The same output as created by convex's ReadDepth java binary (src/CoNVex/inst/java/src/ReadDepth.java),
 # but taking the regions as BED, i.e. 0-based half-open, and without the need to convert CRAM to BAM.
 #   outputs: chr, start, end, nReads, avgDepth
-# Reads with MAPQ<30 are excluded, the same as in the other callers. Keep in sync with run-cnv-depth.
+# Reads with MAPQ<30 are excluded, the same as in the other callers.
+# The command and format are shared with run-cnv-depth in CNVRunner.
 sub aln_depth_profile
 {
     my ($self,$outfile,$job) = @_;
     my $bam = $self->stage_alignment($outfile,$$job{aln});
-    $self->cmd(qq[$$self{samtools} bedcov -c -Q 30 --reference $$self{fa_ref} $$self{regions_bed} $bam | awk 'BEGIN {OFS="\\t"} {sub(/^[Cc][Hh][Rr]/,"",\$1); if (\$1!~/^[0-9XYMT]+\$/) next; len=\$3-\$2; n+=\$NF; printf "%s\\t%d\\t%d\\t%d\\t%.2f\\n",\$1,\$2,\$3,\$NF,(len>0?\$(NF-1)/len:0)} END {if (!n) {print "No reads found" > "/dev/stderr"; exit 1}}' | gzip -c > $outfile.part]);
+    $self->cmd($self->bedcov_command($$self{regions_bed},$bam,count_reads=>1).qq[ | ].$self->convex_table().qq[ | gzip -c > $outfile.part]);
     $self->clean_alignment($bam,$$job{aln});
     rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
 }

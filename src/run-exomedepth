@@ -192,7 +192,7 @@ sub coverage
 {
     my ($self,$outfile,$job) = @_;
     my $bam = $self->stage_alignment($outfile,$$job{aln});
-    $self->cmd(qq[$$self{samtools} bedcov -c -Q 30 --reference $$self{fa_ref} $$self{baits} $bam | awk 'BEGIN {OFS="\\t"} {print \$1,\$2,\$3,\$NF}' | gzip -c > $outfile.part]);
+    $self->cmd($self->bedcov_command($$self{baits},$bam,count_reads=>1).qq[ | ].$self->exomedepth_table().qq[ | gzip -c > $outfile.part]);
     $self->clean_alignment($bam,$$job{aln});
     rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
 }

@@ -151,7 +151,7 @@ sub parse_args
     # exomedepth and xhmm
     $$self{steps} = [];
     push @{$$self{steps}},['bedcov','bedcov',($$self{run}{clamms} ? 'clamms_raw' : ())];
-    if ( $$self{run}{clamms} ) { push @{$$self{steps}},['clamms_metrics','clamms_metrics']; }
+    if ( $$self{run}{clamms} ) { push @{$$self{steps}},['clamms_metrics','clamms_metrics','clamms_stats']; }
     if ( $$self{run}{gatk} ) { push @{$$self{steps}},['gatk_counts','gatk']; }
 
     $$self{picard} = $$self{gatk} unless defined($$self{picard});
@@ -191,7 +191,7 @@ sub main
     }
     if ( $$self{run}{convex} )
     {
-        $self->spawn('run_cmd',"$$self{outdir}/convex/regions.txt",qq[zless $$self{baits} | sed 's,^chr,,i' > $$self{outdir}/convex/regions.txt.part && mv $$self{outdir}/convex/regions.txt.part $$self{outdir}/convex/regions.txt]);
+        $self->spawn('make_convex_regions',"$$self{outdir}/convex/regions.txt");
     }
     $self->spawn('bedcov_regions',$self->bedcov_regions_file());
     $self->wait;
@@ -327,25 +327,6 @@ sub read_jobs
     return \@jobs;
 }
 
-sub ref_chr_prefix
-{
-    my ($self) = @_;
-    if ( !-r $$self{fa_ref} ) { $self->throw("Cannot read reference: $$self{fa_ref}"); }
-    my $line = `zless $$self{fa_ref} | head -1`;
-    if ( !defined($line) or $line !~ /^>/ ) { $self->throw("Expected a FASTA header in $$self{fa_ref}"); }
-    return $line=~/^>(chr)/i ? $1 : '';
-}
-
-# Baits with the chromosome naming of the reference, the order is preserved. This is the same
-# as convex's regions.bed and, with consistent naming, the same as exomedepth's baits.
-sub make_baits
-{
-    my ($self,$outfile) = @_;
-    my $prefix = $self->ref_chr_prefix();
-    $self->cmd(qq[zless $$self{baits} | sed 's,^chr,,i; s,^,$prefix,' > $outfile.part]);
-    rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
-}
-
 # All callers but GATK gCNV use the same bedcov pass and the same read filtering: samtools' default flag
 # filter (unmapped, secondary, QC fail, duplicate) and MAPQ>=30, as recommended by CLAMMS. The callers do
 # the same when computing the profiles themselves. The regions are the baits and, with clamms, the CLAMMS
@@ -371,28 +352,28 @@ sub bedcov
     my $raw  = $$self{run}{clamms} ? $$job{clamms_raw} : '';
     if ( $$self{run}{clamms} ) { $self->cmd(qq[mkdir -p $$self{outdir}/clamms/coverage]); }
     $self->cmd(
-        qq[$$self{samtools} bedcov -c -Q 30 --reference $$self{fa_ref} $regs $bam | awk -v baits=$outfile.part -v wins=$raw.part 'BEGIN {OFS="\\t"}] .
+        $self->bedcov_command($regs,$bam,count_reads=>1) . qq[ | awk -v baits=$outfile.part -v wins=$raw.part 'BEGIN {OFS="\\t"}] .
         qq[ \$4=="b" {print \$1,\$2,\$3,\$5,\$6 | "gzip -c > " baits}] .
         qq[ \$4=="w" {sub(/^chr/,"",\$1); printf "%s\\t%d\\t%d\\t%.6g\\n",\$1,\$2,\$3,\$5/(\$3-\$2) | "gzip -c > " wins}'] );
     if ( $$self{run}{clamms} ) { rename("$raw.part",$raw) or $self->throw("rename $raw.part $raw: $!"); }
     rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
 }
 
-# Same as `samtools bedcov -c -Q 30 $baits | awk '{print $1,$2,$3,$NF}'` in run-exomedepth
+# ExomeDepth format, shared with run-exomedepth via CNVRunner
 sub exomedepth_depth
 {
     my ($self,$outfile,$job) = @_;
     $self->cmd(qq[mkdir -p $$self{outdir}/exomedepth/bedcov]);
-    $self->cmd(qq[zless $$job{bedcov} | awk 'BEGIN {OFS="\\t"} {print \$1,\$2,\$3,\$NF}' | gzip -c > $outfile.part]);
+    $self->cmd(qq[zless $$job{bedcov} | ].$self->exomedepth_table().qq[ | gzip -c > $outfile.part]);
     rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
 }
 
-# Same as the aln_depth_profile in run-convex
+# CoNVex format, shared with run-convex via CNVRunner
 sub convex_depth
 {
     my ($self,$outfile,$job) = @_;
     $self->cmd(qq[mkdir -p $$self{outdir}/convex/depth]);
-    $self->cmd(qq[zless $$job{bedcov} | awk 'BEGIN {OFS="\\t"} {sub(/^[Cc][Hh][Rr]/,"",\$1); if (\$1!~/^[0-9XYMT]+\$/) next; len=\$3-\$2; n+=\$NF; printf "%s\\t%d\\t%d\\t%d\\t%.2f\\n",\$1,\$2,\$3,\$NF,(len>0?\$(NF-1)/len:0)} END {if (!n) {print "No reads found" > "/dev/stderr"; exit 1}}' | gzip -c > $outfile.part]);
+    $self->cmd(qq[zless $$job{bedcov} | ].$self->convex_table().qq[ | gzip -c > $outfile.part]);
     rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
 }
 
@@ -403,7 +384,10 @@ sub sample_depth
     for my $step (@{$$self{steps}})
     {
         my ($func,@keys) = @$step;
-        if ( !grep { !-s $$job{$_} } @keys ) { next; }
+        # A step is complete only when every output it produces is nonempty.
+        # In particular, bedcov may also produce the CLAMMS raw window profile.
+        my @missing_outputs = grep { !-s $$job{$_} } @keys;
+        if ( !@missing_outputs ) { next; }
         if ( !defined $bam ) { $bam = $self->stage_alignment($outfile,$$job{aln}); }
         $self->$func($$job{$keys[0]},$job,$bam);
     }
@@ -520,45 +504,24 @@ sub clamms_resources
     $$self{clamms_regions}     = $self->clamms_chr_naming($$self{clamms_regs},"$$self{outdir}/clamms/ref/clamms_regs.bed");
     $$self{wins} = "$$self{outdir}/clamms/baits.wins";
 }
-sub clamms_chr_naming
-{
-    my ($self,$src,$dst) = @_;
-    if ( $self->is_finished($dst) ) { return $dst; }
-    my $ref_has_chr = $self->ref_chr_prefix() ne '' ? 1 : 0;
-    my $line = `zless $src | head -1`;
-    my $has_chr = $line=~/^chr/i ? 1 : 0;
-    my $expr = '';
-    if ( $ref_has_chr != $has_chr )
-    {
-        $expr = $ref_has_chr ? 's,^,chr,' : 's,^chr,,';
-        $expr = qq[ | sed '$expr' ];
-    }
-    $self->cmd(qq[zless $src $expr | sort -k1,1d -k2,2n -k3,3n > $dst.part && mv $dst.part $dst]);
-    return $dst;
-}
 sub clamms_intervals
 {
     my ($self,$outfile) = @_;
-    $self->cmd(qq[$$self{picard} BedToIntervalList -I $$self{clamms_targets} -SD $$self{fa_ref} -O $outfile.part]);
+    $self->cmd($self->bed_to_interval_list_command($$self{clamms_targets},"$outfile.part"));
     rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
 }
 sub clamms_windows
 {
     my ($self,$outfile) = @_;
-    $self->cmd(qq[/bin/bash -o pipefail $$self{clamms_dir}/annotate_windows.sh $$self{clamms_targets} $$self{fa_ref} $$self{clamms_mappability} $$self{isize} $$self{clamms_regions} > $outfile.part]);
-    if ( !-s "$outfile.part" ) { $self->throw("Window annotation produced no windows: $outfile.part"); }
-    # Preserve reference naming for bedcov, and use unprefixed names for CLAMMS.
-    $self->cmd(qq[sed 's,chr,,g' $outfile.part > $$self{wins}.part]);
-    rename("$$self{wins}.part",$$self{wins}) or $self->throw("rename $$self{wins}.part $$self{wins}: $!");
-    rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
+    $self->annotate_clamms_windows($outfile,$$self{clamms_targets},$$self{clamms_mappability},$$self{clamms_regions},$$self{wins});
 }
 sub clamms_metrics
 {
     my ($self,$outfile,$job,$bam) = @_;
     $self->cmd(qq[mkdir -p $$self{outdir}/clamms/metrics $$self{outdir}/clamms/stats]);
-    $self->cmd(qq[$$self{picard} CollectHsMetrics -VALIDATION_STRINGENCY SILENT -R $$self{fa_ref} -I $bam -O $outfile.part -BI $$self{clamms_targets}.intervals -TI $$self{clamms_targets}.intervals]);
+    $self->cmd($self->hs_metrics_command("$$self{clamms_targets}.intervals",$bam,"$outfile.part"));
 
-    $self->cmd("$$self{samtools} stats --reference $$self{fa_ref} $bam > $$job{clamms_stats}.part");
+    $self->cmd($self->alignment_stats_command($bam,"$$job{clamms_stats}.part"));
     rename("$$job{clamms_stats}.part",$$job{clamms_stats}) or $self->throw("rename $$job{clamms_stats}.part $$job{clamms_stats}: $!");
 
     rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
@@ -568,18 +531,11 @@ sub clamms_coverage
 {
     my ($self,$outfile,$job) = @_;
     $self->cmd(qq[zless $$job{clamms_raw} > $outfile.raw]);
-    $self->cmd(qq[$$self{clamms_dir}/normalize_coverage $outfile.raw $$self{wins} | sed 's,^chr,,' > $outfile.part]);
+    $self->cmd($self->normalize_clamms_command("$outfile.raw",$$self{wins},"$outfile.part"));
     unlink("$outfile.raw");
     rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
 }
 
-# XHMM: the same as in run-xhmm
-sub make_interval_list
-{
-    my ($self,$outfile) = @_;
-    $self->cmd(qq[$$self{picard} BedToIntervalList -I $$self{baits} -SD $$self{fa_ref} -O $outfile.part]);
-    rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
-}
 # The same as the depth in run-xhmm. The bait depths from the shared bedcov profile are put in the
 # order of the interval list, which is how run-xhmm runs bedcov
 sub xhmm_depth
@@ -593,39 +549,20 @@ sub xhmm_depth
         qq[ > $outfile.part]);
     rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
 }
-# Same as xhmm_table in run-xhmm: convert `chr,beg,end,depth_sum` to GATK DepthOfCoverage's sample_interval_summary,
-# of which `xhmm --mergeGATKdepths` uses the first column (the target) and the column SAMPLE_mean_cvg
-sub xhmm_table
-{
-    my ($self,$sample) = @_;
-    return
-        qq[awk -v smpl='$sample' 'BEGIN {OFS="\\t"; print "Target","total_coverage","average_coverage",smpl"_total_cvg",smpl"_mean_cvg"}] .
-        qq[ {len=\$3-\$2; tgt=\$1":"(\$2+1); if (len>1) tgt=tgt"-"\$3; mean=sprintf("%.2f",len>0?\$4/len:0); print tgt,\$4,mean,\$4,mean}'];
-}
-
-# GATK gCNV: the same as in run-gatk-cnv
-sub options
-{
-    my ($self,$tool) = @_;
-    my $options = $$self{tool_options}{$tool} || '';
-    if ( ref($options) ) { $self->throw("tool_options/$tool must be a command line string"); }
-    return $options;
-}
+# GATK gCNV preprocessing and counts use the shared commands in CNVRunner.
 sub gatk_preprocess
 {
     my ($self,$outfile) = @_;
-    my $extra = $self->options('PreprocessIntervals');
-    $extra .= " -XL $$self{exclude_intervals}" if defined($$self{exclude_intervals});
-    $self->cmd("$$self{picard} BedToIntervalList -SD $$self{fa_ref} -I $$self{baits} -O $$self{outdir}/gatk/baits.interval_list");
-    $self->cmd("$$self{gatk} PreprocessIntervals -R $$self{fa_ref} -L $$self{outdir}/gatk/baits.interval_list --bin-length 0 --padding $$self{padding} -imr OVERLAPPING_ONLY $extra -O $outfile.part.interval_list");
+    my $intervals = "$$self{outdir}/gatk/baits.interval_list";
+    $self->cmd($self->bed_to_interval_list_command($$self{baits},$intervals));
+    $self->cmd($self->gatk_preprocess_command($intervals,"$outfile.part.interval_list"));
     rename("$outfile.part.interval_list",$outfile) or $self->throw("rename $outfile: $!");
 }
 sub gatk_counts
 {
     my ($self,$outfile,$job,$bam) = @_;
     $self->cmd(qq[mkdir -p $$self{outdir}/gatk/read-counts]);
-    my $extra = $self->options('CollectReadCounts');
-    $self->cmd("$$self{gatk} CollectReadCounts -R $$self{fa_ref} -L $$self{outdir}/gatk/preprocessed.interval_list -imr OVERLAPPING_ONLY -I $bam --format TSV $extra -O $outfile.part.tsv");
+    $self->cmd($self->gatk_counts_command("$$self{outdir}/gatk/preprocessed.interval_list",$bam,"$outfile.part.tsv"));
     $self->cmd("gzip -c $outfile.part.tsv > $outfile.part && rm -f $outfile.part.tsv");
     rename("$outfile.part",$outfile) or $self->throw("rename $outfile: $!");
 }

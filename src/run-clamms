@@ -192,55 +192,10 @@ sub save_config
 sub fix_resource_chr_naming
 {
     my ($self) = @_;
-
-    if ( !-r $$self{fa_ref} ) { $self->throw("Cannot read reference: $$self{fa_ref}"); }
-    my $line = `zless $$self{fa_ref} | head -1`;
-    if ( !defined($line) or $line !~ /^>/ ) { $self->throw("Expected a FASTA header in $$self{fa_ref}"); }
-    my $ref_has_chr = $line=~/^>chr/i ? 1 : 0;
-
     $self->cmd(qq[mkdir -p $$self{outdir}/ref]);
-
-    if ( !$self->is_finished("$$self{outdir}/ref/targets.bed") )
-    {
-        $line = `zless $$self{baits} | head -1`;
-        my $has_chr = $line=~/^chr/i ? 1 : 0;
-        my $expr = '';
-        if ( $ref_has_chr != $has_chr )
-        {
-            $expr = $ref_has_chr ? 's,^,chr,' : 's,^chr,,';
-            $expr = qq[ | sed '$expr' ];
-        }
-        $self->cmd(qq[zless $$self{baits} $expr | sort -k1,1d -k2,2n -k3,3n > $$self{outdir}/ref/targets.bed.part && mv $$self{outdir}/ref/targets.bed.part $$self{outdir}/ref/targets.bed]);
-    }
-    $$self{baits} = "$$self{outdir}/ref/targets.bed";
-
-    if ( !$self->is_finished("$$self{outdir}/ref/mappability.bed") )
-    {
-        $line = `zless $$self{mappability} | head -1`;
-        my $has_chr = $line=~/^chr/i ? 1 : 0;
-        my $expr = '';
-        if ( $ref_has_chr != $has_chr )
-        {
-            $expr = $ref_has_chr ? 's,^,chr,' : 's,^chr,,';
-            $expr = qq[ | sed '$expr' ];
-        }
-        $self->cmd(qq[zless $$self{mappability} $expr | sort -k1,1d -k2,2n -k3,3n > $$self{outdir}/ref/mappability.bed.part && mv $$self{outdir}/ref/mappability.bed.part $$self{outdir}/ref/mappability.bed]);
-    }
-    $$self{mappability} = "$$self{outdir}/ref/mappability.bed";
-
-    if ( !$self->is_finished("$$self{outdir}/ref/clamms_regs.bed") )
-    {
-        $line = `zless $$self{clamms_regs} | head -1`;
-        my $has_chr = $line=~/^chr/i ? 1 : 0;
-        my $expr = '';
-        if ( $ref_has_chr != $has_chr )
-        {
-            $expr = $ref_has_chr ? 's,^,chr,' : 's,^chr,,';
-            $expr = qq[ | sed '$expr' ];
-        }
-        $self->cmd(qq[zless $$self{clamms_regs} $expr | sort -k1,1d -k2,2n -k3,3n > $$self{outdir}/ref/clamms_regs.bed.part && mv $$self{outdir}/ref/clamms_regs.bed.part $$self{outdir}/ref/clamms_regs.bed]);
-    }
-    $$self{clamms_regs} = "$$self{outdir}/ref/clamms_regs.bed";
+    $$self{baits} = $self->clamms_chr_naming($$self{baits},"$$self{outdir}/ref/targets.bed");
+    $$self{mappability} = $self->clamms_chr_naming($$self{mappability},"$$self{outdir}/ref/mappability.bed");
+    $$self{clamms_regs} = $self->clamms_chr_naming($$self{clamms_regs},"$$self{outdir}/ref/clamms_regs.bed");
 }
 
 sub unique_name
@@ -294,7 +249,7 @@ sub read_jobs
 sub make_intervals
 {
     my ($self,$outfile,$baits) = @_;
-    $self->cmd(qq[$$self{picard} BedToIntervalList -I $$self{baits} -SD $$self{fa_ref} -O $outfile.part],java_err_file=>"$outfile.java_log");
+    $self->cmd($self->bed_to_interval_list_command($$self{baits},"$outfile.part"),java_err_file=>"$outfile.java_log");
     unlink("$outfile.java_log");
     unlink("$outfile.java_log.prev");
     rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
@@ -302,20 +257,15 @@ sub make_intervals
 sub make_windows
 {
     my ($self,$outfile,$baits) = @_;
-    $self->cmd(qq[/bin/bash -o pipefail $$self{clamms_dir}/annotate_windows.sh $baits $$self{fa_ref} $$self{mappability} $$self{isize} $$self{clamms_regs} > $outfile.part]);
-    if ( !-s "$outfile.part" ) { $self->throw("Window annotation produced no windows: $outfile.part"); }
-    # Preserve reference naming for bedcov, and use unprefixed names for CLAMMS.
-    $self->cmd(qq[sed 's,chr,,g' $outfile.part > $$self{wins}.part]);
-    rename("$$self{wins}.part",$$self{wins}) or $self->throw("rename $$self{wins}.part $$self{wins}: $!");
-    rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
+    $self->annotate_clamms_windows($outfile,$baits,$$self{mappability},$$self{clamms_regs},$$self{wins});
 }
 sub coverage
 {
     my ($self,$outfile,$job,$bam) = @_;
     my $staged = !defined($bam);
     if ( $staged ) { $bam = $self->stage_alignment($outfile,$$job{aln}); }
-    $self->cmd(qq[$$self{samtools} bedcov -Q 30 $$self{wins}.bedcov $bam | awk '{sub(/^chr/,"",\$1); printf "%s\\t%d\\t%d\\t%.6g\\n",\$1,\$2,\$3,\$NF/(\$3-\$2);}' > $outfile.raw]);
-    $self->cmd(qq[$$self{clamms_dir}/normalize_coverage $outfile.raw $$self{wins} | sed 's,^chr,,' > $outfile.part]);
+    $self->cmd($self->bedcov_command("$$self{wins}.bedcov",$bam).qq[ | awk '{sub(/^chr/,"",\$1); printf "%s\\t%d\\t%d\\t%.6g\\n",\$1,\$2,\$3,\$NF/(\$3-\$2);}' > $outfile.raw]);
+    $self->cmd($self->normalize_clamms_command("$outfile.raw",$$self{wins},"$outfile.part"));
     $self->cmd(qq[gzip $outfile.raw]);
     if ( $staged ) { $self->clean_alignment($bam,$$job{aln}); }
     rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
@@ -339,11 +289,11 @@ sub hs_metrics
     my ($self,$outfile,$job,$bam) = @_;
     my $staged = !defined($bam);
     if ( $staged ) { $bam = $self->stage_alignment($outfile,$$job{aln}); }
-    $self->cmd(qq[$$self{picard} CollectHsMetrics -VALIDATION_STRINGENCY SILENT -R $$self{fa_ref} -I $bam -O $outfile.part -BI $$self{baits}.intervals -TI $$self{baits}.intervals],java_err_file=>"$outfile.java_log");
+    $self->cmd($self->hs_metrics_command("$$self{baits}.intervals",$bam,"$outfile.part"),java_err_file=>"$outfile.java_log");
     unlink("$outfile.java_log");
     unlink("$outfile.java_log.prev");
 
-    $self->cmd("$$self{samtools} stats $bam > $$job{stats}.part");
+    $self->cmd($self->alignment_stats_command($bam,"$$job{stats}.part"));
     rename("$$job{stats}.part",$$job{stats}) or $self->throw("rename $$job{stats}.part $$job{stats}: $!");
 
     if ( $staged ) { $self->clean_alignment($bam,$$job{aln}); }
