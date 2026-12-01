@@ -27,6 +27,11 @@ use base qw(CNVRunner);
 use strict;
 use warnings;
 
+use Cwd qw(abs_path);
+use File::Basename qw(dirname);
+use Scalar::Util qw(looks_like_number);
+use POSIX qw(isfinite);
+
 sub new
 {
     my ($class,@args) = @_;
@@ -36,7 +41,7 @@ sub new
     $$self{gatk}        = 'gatk --java-options "-Xmx500m"';
     $$self{picard}      = undef;
     $$self{xhmm}        = 'xhmm';
-    $$self{xhmm_params} = 'params.txt';
+    $$self{xhmm_params} = undef;
     $$self{xhmm_r}      = 'R_functions';
     $$self{rscript}     = 'Rscript';
     $$self{samtools}    = 'samtools';
@@ -45,6 +50,7 @@ sub new
     $$self{baits}       = 'baits.txt';
     $$self{nbatch}      = 100;
     $$self{depth_dir}   = undef;
+    $$self{xhmm_depth_filters} = $self->xhmm_depth_defaults;
     $$self{_sampleconf} = q[
 
         gatk     => ']. $$self{gatk} .q[',
@@ -54,7 +60,18 @@ sub new
         memstep => 2_000,         # extra job memory requested after a Java OOM
         xhmm     => ']. $$self{xhmm} .q[',
         xhmm_r   => ']. $$self{xhmm_r} .q[',
-        xhmm_params => ']. $$self{xhmm_params} .q[',
+        xhmm_params => undef,    # use params.txt beside the xhmm executable
+
+        # Depth filters: a nonnegative number (fixed), 'auto', or undef (disabled).
+        # D is the batch median sample mean over autosomal targets passing size/GC filters.
+        xhmm_depth_filters => {
+            minMeanTargetRD => 10,       # auto: max(10, 0.1*D)
+            maxMeanTargetRD => 'auto',   # auto: 5*D
+            minMeanSampleRD => 25,       # auto: max(25, 0.25*D)
+            maxMeanSampleRD => undef,    # auto: 2*D
+            maxSdSampleRD   => 'auto',   # auto: 1.5*D
+            maxSdTargetRD   => 'auto',   # auto: 0.3*D, after PCA
+        },
 
         # Used to index alignments fetched from iRODS
         samtools => ']. $$self{samtools} .q[',
@@ -109,6 +126,15 @@ sub parse_args
     if ( !exists($$self{outdir}) ) { $self->throw("Expected the -o option."); }
     if ( !exists($$self{bam_sample_sex}) ) { $self->throw("Expected the -b option."); }
     if ( !exists($$self{baits}) ) { $self->throw("Expected the -r option."); }
+    $self->validate_xhmm_depth_filters;
+
+    if ( !defined($$self{xhmm_params}) )
+    {
+        my ($xhmm) = $self->cmd("command -v $$self{xhmm}");
+        chomp($xhmm);
+        $$self{xhmm_params} = dirname(abs_path($xhmm)).'/params.txt';
+    }
+    if ( !-r $$self{xhmm_params} ) { $self->throw("Cannot read XHMM parameters: $$self{xhmm_params}"); }
 
     $self->set_temp_dir($$self{outdir});
 }
@@ -334,12 +360,157 @@ sub plot_hmm
     $self->cmd(qq[$$self{rscript} $$self{outdir}/plot.r && touch $outfile]);
 }
 
+sub xhmm_depth_defaults
+{
+    return {
+        minMeanTargetRD => 10, maxMeanTargetRD => 'auto',
+        minMeanSampleRD => 25, maxMeanSampleRD => undef,
+        maxSdSampleRD => 'auto', maxSdTargetRD => 'auto',
+    };
+}
+
+sub validate_xhmm_depth_filters
+{
+    my ($self) = @_;
+    my $defaults = $self->xhmm_depth_defaults;
+    my $config = exists($$self{xhmm_depth_filters}) ? $$self{xhmm_depth_filters} : {};
+    ref($config) eq 'HASH' or $self->throw('xhmm_depth_filters must be a hash');
+    for my $name (sort keys %$config)
+    {
+        exists($$defaults{$name}) or $self->throw("Unknown XHMM depth filter: $name");
+        my $value = $$config{$name};
+        next if !defined($value) || (!ref($value) && $value eq 'auto');
+        !ref($value) && looks_like_number($value) && isfinite(0+$value) && $value>=0
+            or $self->throw("xhmm_depth_filters $name: expected a nonnegative finite number, 'auto', or undef");
+    }
+    my $filters = { %$defaults, %$config };
+    $self->check_xhmm_depth_ranges($filters);
+    return $filters;
+}
+
+sub check_xhmm_depth_ranges
+{
+    my ($self,$filters) = @_;
+    for my $kind (qw(Target Sample))
+    {
+        my ($min,$max) = ("minMean${kind}RD","maxMean${kind}RD");
+        next if !defined($$filters{$min}) || !defined($$filters{$max});
+        next if $$filters{$min} eq 'auto' || $$filters{$max} eq 'auto';
+        $$filters{$min} <= $$filters{$max}
+            or $self->throw("XHMM depth filters: $min exceeds $max");
+    }
+}
+
+# Estimate the coverage scale before applying depth filters, avoiding circular cutoffs.
+# Matrix rows are samples; the header contains an ID field followed by target IDs.
+sub xhmm_batch_depth
+{
+    my ($self,$matrix,$gc_file) = @_;
+    my %excluded;
+    open(my $gc,'<',$gc_file) or $self->throw("$gc_file: $!");
+    while (my $line=<$gc>)
+    {
+        my ($target) = split(' ',$line);
+        $excluded{$target} = 1 if defined($target);
+    }
+    close($gc) or $self->throw("close failed: $gc_file: $!");
+
+    open(my $fh,'<',$matrix) or $self->throw("$matrix: $!");
+    my $header = <$fh>;
+    defined($header) or $self->throw("Empty XHMM depth matrix: $matrix");
+    my @targets = split(' ',$header);
+    shift @targets;
+    my @eligible;
+    for (my $i=0; $i<@targets; $i++)
+    {
+        next if exists($excluded{$targets[$i]});
+        next unless $targets[$i] =~ /^(?:chr)?([1-9]|1[0-9]|2[0-2]):([0-9]+)-([0-9]+)$/i;
+        my $size = $3-$2+1;
+        push @eligible,$i if $size>=10 && $size<=10000;
+    }
+    @eligible or $self->throw("Cannot calculate automatic XHMM depth limits: no eligible autosomal targets in $matrix");
+
+    my @means;
+    while (my $line=<$fh>)
+    {
+        my @values = split(' ',$line);
+        next unless @values;
+        my $sample = shift @values;
+        @values == @targets or $self->throw("Wrong number of depths for sample $sample in $matrix");
+        my $sum = 0;
+        for my $i (@eligible)
+        {
+            my $value = $values[$i];
+            looks_like_number($value) && isfinite(0+$value) && $value>=0
+                or $self->throw("Invalid depth for sample $sample, target $targets[$i] in $matrix");
+            $sum += $value;
+        }
+        push @means,$sum/@eligible;
+    }
+    close($fh) or $self->throw("close failed: $matrix: $!");
+    @means or $self->throw("Cannot calculate automatic XHMM depth limits: no samples in $matrix");
+    @means = sort {$a<=>$b} @means;
+    my $mid = int(@means/2);
+    my $depth = @means%2 ? $means[$mid] : $means[$mid-1]/2+$means[$mid]/2;
+    isfinite($depth) && $depth>0
+        or $self->throw("Cannot calculate automatic XHMM depth limits: median sample depth must be positive in $matrix");
+    return ($depth,scalar @eligible,scalar @means);
+}
+
+sub resolve_xhmm_depth_filters
+{
+    my ($self,$dir) = @_;
+    my $requested = $self->validate_xhmm_depth_filters;
+    my %resolved = %$requested;
+    my ($depth,$ntargets,$nsamples);
+    if ( grep {defined($_) && $_ eq 'auto'} values %resolved )
+    {
+        ($depth,$ntargets,$nsamples) = $self->xhmm_batch_depth("$dir/DATA.RD.txt","$$self{outdir}/baits.extreme-gc.txt");
+        my %factors = (minMeanTargetRD=>0.1, maxMeanTargetRD=>5,
+            minMeanSampleRD=>0.25, maxMeanSampleRD=>2, maxSdSampleRD=>1.5, maxSdTargetRD=>0.3);
+        my %floors = (minMeanTargetRD=>10, minMeanSampleRD=>25);
+        for my $name (keys %resolved)
+        {
+            next unless defined($resolved{$name}) && $resolved{$name} eq 'auto';
+            my $value = $factors{$name}*$depth;
+            $value = $floors{$name} if exists($floors{$name}) && $value<$floors{$name};
+            isfinite($value) or $self->throw("Automatic XHMM depth filter $name is not finite");
+            $resolved{$name} = $value;
+        }
+    }
+    $self->check_xhmm_depth_ranges(\%resolved);
+
+    my $report = "$dir/DATA.depth_filters.tsv";
+    open(my $fh,'>',"$report.part") or $self->throw("$report.part: $!");
+    print $fh "# median_sample_depth\t".(defined($depth) ? $depth : 'not_calculated')."\n";
+    print $fh "# eligible_autosomal_targets\t$ntargets\n# samples\t$nsamples\n" if defined($depth);
+    print $fh "filter\tconfigured\teffective\n";
+    for my $name (sort keys %resolved)
+    {
+        # Canonical numeric values also ensure safe command-line interpolation.
+        $resolved{$name} = 0+$resolved{$name} if defined($resolved{$name});
+        print $fh join("\t",$name,
+            defined($$requested{$name}) ? $$requested{$name} : 'undef',
+            defined($resolved{$name}) ? $resolved{$name} : 'disabled')."\n";
+    }
+    close($fh) or $self->throw("close failed: $report.part: $!");
+    rename("$report.part",$report) or $self->throw("rename $report.part $report: $!");
+    return \%resolved;
+}
+
+sub xhmm_depth_options
+{
+    my ($self,$filters,@names) = @_;
+    return join('',map {defined($$filters{$_}) ? " --$_ $$filters{$_}" : ''} @names);
+}
+
 sub run_xhmm_batch
 {
     my ($self,$outfile,$dir,$jobs) = @_;
 
     $self->cmd("mkdir -p $dir");
     $self->merge_gatk_depths("$dir/DATA.RD.txt",$jobs);
+    my $filters = $self->resolve_xhmm_depth_filters($dir);
 
     # filter samples and targets and then mean-center the targets
     my $cmd =
@@ -350,9 +521,7 @@ sub run_xhmm_batch
         qq[ --outputExcludedSamples $dir/DATA.filtered_centered.RD.txt.filtered_samples.txt] .
         qq[ --excludeTargets $$self{outdir}/baits.extreme-gc.txt] .      # todo: pseq to generate --excludeTargets ./low_complexity_targets.txt
         qq[ --minTargetSize 10 --maxTargetSize 10000] .
-        qq[ --minMeanTargetRD 10 --maxMeanTargetRD 500] .
-        qq[ --minMeanSampleRD 25 --maxMeanSampleRD 200] .
-        qq[ --maxSdSampleRD 150] .
+        $self->xhmm_depth_options($filters,qw(minMeanTargetRD maxMeanTargetRD minMeanSampleRD maxMeanSampleRD maxSdSampleRD)) .
         qq[ && mv $dir/DATA.filtered_centered.RD.txt.part $dir/DATA.filtered_centered.RD.txt];
     $self->cmd($cmd);
 
@@ -371,7 +540,7 @@ sub run_xhmm_batch
         qq[ -o $dir/DATA.PCA_normalized.filtered.sample_zscores.RD.txt ] .
         qq[ --outputExcludedTargets $dir/DATA.PCA_normalized.filtered.sample_zscores.RD.txt.filtered_targets.txt ] .
         qq[ --outputExcludedSamples $dir/DATA.PCA_normalized.filtered.sample_zscores.RD.txt.filtered_samples.txt ] .
-        qq[ --maxSdTargetRD 30 ] .
+        $self->xhmm_depth_options($filters,'maxSdTargetRD') .
         qq[ && touch $dir/DATA.PCA_normalized.filtered.sample_zscores.RD.done];
     $self->cmd($cmd);
 

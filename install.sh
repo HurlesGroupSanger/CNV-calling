@@ -176,6 +176,6 @@ perl -MRunner -e1 || exit 1
 samtools bedcov 2>&1 | grep -q -- '-c ' || exit 1
 annot-tsv --version >/dev/null 2>&1 || exit 1
 xhmm --version >/dev/null 2>&1 || exit 1
-echo "Configure Picard/GATK commands, XHMM params.txt and reference files before running."
+echo "Configure Picard/GATK commands and reference files before running; XHMM uses its bundled params.txt by default."
 echo "Runner defaults to LSF; use +local for serial execution or +js slurm for SLURM."
 
