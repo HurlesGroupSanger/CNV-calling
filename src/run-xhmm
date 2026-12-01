@@ -118,8 +118,15 @@ sub main
 
     my ($jobs,$batches) = $self->read_jobs();
 
-    # Run `gatk -T AnnotateIntervals` to get GC content, convert to the expected format (chr:beg-end\tgc),
-    # and extract tragets with extreme GC
+    # Format GC annotations and select extreme-GC targets
+    #   input (AnnotateIntervals; skip @ metadata and column header):
+    #       CONTIG  START  END  GC_CONTENT
+    #       chr1    101    110  0.05        # chr,beg1,end1,gc (end inclusive)
+    #   output (gc.txt, headerless TSV; input order):
+    #       chr1:101-110  0.05              # chr:beg1-end1,gc
+    #   output (baits.extreme-gc.txt):
+    #       chr1:101-110                    # targets with gc < 0.1 or > 0.9
+    #   assumes: numeric GC fraction in $4; no missing values
     my $outfile = "$$self{outdir}/gc.txt";
     my $cmd =
         qq[cp $$self{baits} $$self{outdir}/baits.bed] .
@@ -132,6 +139,14 @@ sub main
     $self->wait;
 
     # Optional step, unfinished in this pipeline
+    #   input (pseq loc-stats; skip one header, sort by $1):
+    #       1  ...  0.30       # $1 = numeric index; $10 = complexity
+    #   input (EXOME.interval_list, IDs only; matching order/count):
+    #       chr1:101-110       # chr:beg1-end1; no Picard headers/columns
+    #   output (DATA.locus_complexity.txt):
+    #       chr1:101-110  0.30 # target,complexity
+    #   output (low_complexity_targets.txt):
+    #       chr1:101-110       # targets with complexity > 0.25
     #   $cmd =
     #       qq[$$self{pseq} $$self{outdir} loc-intersect --group refseq --locdb /path/to/locdb --file ./EXOME.interval_list --out ./annotated_targets.refseq
     #      pseq . loc-stats --locdb ./EXOME.targets.LOCDB --group targets --seqdb ./seqdb | \
@@ -146,7 +161,12 @@ sub main
     $self->spawn('make_interval_list',"$$self{outdir}/baits.txt.interval_list");
     $self->wait;
 
-    # The intervals as BED for samtools bedcov, in the same order
+    # Convert Picard intervals to BED for bedcov (preserve row order)
+    #   input (skip @ headers):
+    #       chr1  101  110  +  bait1  # chr,beg1,end1,strand,name (end inclusive)
+    #   output (headerless TSV):
+    #       chr1  100  110            # chr,beg0,end0 (end exclusive)
+    #   assumes: no other headers/blank rows
     $cmd = qq[awk 'BEGIN {OFS="\\t"} !/^\@/ {print \$1,\$2-1,\$3}' $$self{outdir}/baits.txt.interval_list > $$self{outdir}/baits.txt.bed.part && mv $$self{outdir}/baits.txt.bed.part $$self{outdir}/baits.txt.bed];
     $self->spawn('run_cmd',"$$self{outdir}/baits.txt.bed",$cmd);
     $self->wait;

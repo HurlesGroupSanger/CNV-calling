@@ -8,24 +8,44 @@ use Cwd qw(abs_path);
 # filtering and profile formats here so cached and directly computed depths agree.
 # Command builders leave staging, scheduling and validation to the caller.
 # The preparation methods below also publish their .part files on success.
+# Format conventions below:
+#   beg0,end0: 0-based, end exclusive; beg1,end1: 1-based, end inclusive
+#   awk input: whitespace-separated, numeric values; no headers/blank rows unless shown
 sub bedcov_command
 {
     my ($self,$regions,$bam,%options) = @_;
     my $counts = $options{count_reads} ? ' -c' : '';
     # samtools' default flag filter excludes unmapped, secondary, QC-fail and
     # duplicate reads. All callers additionally require MAPQ >= 30.
+    # Append coverage to BED fields, for one alignment
+    #   input:
+    #       chr1  100  110  bait1          # chr,beg0,end0,[annotations]
+    #   output (with -c):
+    #       chr1  100  110  bait1  250  3  # BED fields,depth_sum,nReads
+    #   without -c: omit nReads; depth_sum = sum of per-base depths
     return "$$self{samtools} bedcov$counts -Q 30 --reference $$self{fa_ref} $regions $bam";
 }
 
 sub exomedepth_table
 {
     my ($self) = @_;
-    # The last column of bedcov -c is the read count, rather than the depth sum.
+    # Extract ExomeDepth read counts (preserve row order)
+    #   input (bedcov -c):
+    #       chr1  100  110  bait1  250  3  # BED fields,depth_sum,nReads
+    #   output (headerless TSV):
+    #       chr1  100  110  3              # chr,beg0,end0,nReads
+    #   assumes: one alignment; nReads is $NF, annotations optional
     return q[awk 'BEGIN {OFS="\t"} {print $1,$2,$3,$NF}'];
 }
 
-# bedcov -c produces depth_sum and read_count as its last two columns.
-# CoNVex uses unprefixed chromosome names and mean depth rounded to two decimals.
+# Format CoNVex depth (preserve row order)
+#   input (bedcov -c):
+#       chr1  100  110  bait1  250  3  # chr,beg0,end0,[annotations],depth_sum,nReads
+#   output (headerless TSV):
+#       1     100  110  3  25.00      # chr,beg0,end0,nReads,avgDepth
+#   avgDepth: depth_sum/(end0-beg0), %.2f; 0 for nonpositive lengths
+#   chromosomes: strip chr (any case); keep ^[0-9XY]+$ (character whitelist)
+#   assumes: one alignment; fail if retained nReads sum to 0
 sub convex_table
 {
     my ($self) = @_;
@@ -33,7 +53,7 @@ sub convex_table
         BEGIN { OFS="\t" }
         {
             sub(/^[Cc][Hh][Rr]/,"",$1);
-            if ($1 !~ /^[0-9XYMT]+$/) next;
+            if ($1 !~ /^[0-9XY]+$/) next;
             length_bp = $3-$2;
             total_reads += $NF;
             mean_depth = length_bp>0 ? $(NF-1)/length_bp : 0;
@@ -48,9 +68,15 @@ sub convex_table
     '];
 }
 
-# Convert chr,beg,end,depth_sum into GATK DepthOfCoverage's interval summary.
-# XHMM consumes the Target and SAMPLE_mean_cvg columns. BED starts are 0-based;
-# Target uses 1-based inclusive coordinates, with a special form for single bases.
+# Format GATK DepthOfCoverage interval summary for XHMM (sample S)
+#   input:
+#       chr1  100  110  250  # chr,beg0,end0,depth_sum; later fields ignored
+#   output (TSV with header):
+#       Target        total_coverage  average_coverage  S_total_cvg  S_mean_cvg
+#       chr1:101-110  250             25.00             250          25.00
+#   Target: chr:beg1-end1; single base: chr:pos1; input row order preserved
+#   mean: depth_sum/(end0-beg0), %.2f; 0 for nonpositive lengths
+#   assumes: depth_sum in $4; XHMM uses Target and S_mean_cvg
 sub xhmm_table
 {
     my ($self,$sample) = @_;

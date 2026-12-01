@@ -116,7 +116,11 @@ sub main
 
     my ($jobs,$batches) = $self->read_jobs();
 
-    # prepare targets, ExomeDepth would like to have chr,beg,end,gene but we only have chr,beg,end
+    # Add synthetic gene/target labels for ExomeDepth (preserve row order)
+    #   input (headerless BED; existing annotations ignored):
+    #       chr1  100  110               # chr,beg0,end0 (end exclusive)
+    #   output (targets.txt, headerless TSV):
+    #       chr1  100  110  chr1_100_110  # chr,beg0,end0,gene
     my $cmd =
         qq[zless $$self{baits} | awk '{printf "%s\\t%s\\t%s\\t%s_%s_%s\\n",\$1,\$2,\$3,\$1,\$2,\$3}' > $$self{targets}.part && ] .
         qq[ mv $$self{targets}.part $$self{targets}];

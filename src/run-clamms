@@ -264,6 +264,13 @@ sub coverage
     my ($self,$outfile,$job,$bam) = @_;
     my $staged = !defined($bam);
     if ( $staged ) { $bam = $self->stage_alignment($outfile,$$job{aln}); }
+    # Calculate CLAMMS mean window depths (preserve window order)
+    #   input (bedcov without -c):
+    #       chr1  100  110  ...  250  # chr,beg0,end0,[annotations],depth_sum ($NF)
+    #   output (.raw, headerless TSV):
+    #       1     100  110  25        # chr,beg0,end0,avgDepth (%.6g)
+    #   avgDepth: depth_sum/(end0-beg0); strip lowercase chr
+    #   assumes: one alignment; beg0/end0 = 0-based, end exclusive; end0 > beg0
     $self->cmd($self->bedcov_command("$$self{wins}.bedcov",$bam).qq[ | awk '{sub(/^chr/,"",\$1); printf "%s\\t%d\\t%d\\t%.6g\\n",\$1,\$2,\$3,\$NF/(\$3-\$2);}' > $outfile.raw]);
     $self->cmd($self->normalize_clamms_command("$outfile.raw",$$self{wins},"$outfile.part"));
     $self->cmd(qq[gzip $outfile.raw]);

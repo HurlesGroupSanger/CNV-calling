@@ -335,6 +335,12 @@ sub generate_features
     $self->cmd("mkdir -p $dir");
 
     my $nseq = (grep {chomp} `zless $$self{baits} | wc -l`)[0];
+    # Format bait regions for faidx (preserve row order)
+    #   input (headerless BED; extra fields ignored):
+    #       chr1  100  110  # chr,beg0,end0 (end exclusive)
+    #   output (regions.txt):
+    #       chr1:100-110    # faidx interprets as chr:beg1-end1 (end inclusive)
+    #   coordinates: copied verbatim; no beg0 -> beg1 conversion
     my $cmd =
         qq[zless $$self{baits} | awk '{printf "%s:%s-%s\\n",\$1,\$2,\$3}' > $dir/regions.txt && ] .
         qq[samtools faidx -r $dir/regions.txt $$self{fa_ref} > $dir/in.fa && ] .
@@ -555,7 +561,7 @@ sub call_cnvs
 
     # Generate breakpoints from the depth profile
     #   input:
-    #       1	65465	65673	117	45.8    # the columns are: chr,beg,end,nReads,avgDepth
+    #       1	65465	65673	117	45.8    # the columns are: chr,beg0,end0,nReads,avgDepth (end exclusive)
     #       1	68937	70108	727	62.33
     #       1	450640	451778	789	69.5
     #       1	685616	686754	733	64.4
@@ -595,7 +601,14 @@ sub call_cnvs
     my @files = grep {chomp} `cat $dir/correlations.txt | sort -k3,3gr | cut -f1 | tail -n +2 | head -$$self{nR2_samples}`;
     $self->calc_log2r(out_fh=>$fh,files=>[$$job{depth},@files],chr_expr=>qr/^[0-9]+$/,norm=>\%norm);
 
-    # chrX, use only same-sex samples
+    # Select same-sex reference samples for chrX (example: target male)
+    #   input (correlations.txt, headerless TSV):
+    #       target.gz  M  1.00  25  # depth_file,sex,correlation,mean_autosomal_depth
+    #       ref1.gz    M  0.98  30
+    #       ref2.gz    F  0.97  28
+    #   output:
+    #       ref1.gz                 # up to nR2_samples paths, correlation descending
+    #   assumes: case-matching sex; no whitespace in fields; first match = target
     @files = grep {chomp} `cat $dir/correlations.txt | sort -k3,3gr | awk '\$2=="$$job{sex}"' | cut -f1 | tail -n +2 | head -$$self{nR2_samples}`;
     $self->calc_log2r(out_fh=>$fh,files=>[$$job{depth},@files],chr_expr=>qr/^X$/,norm=>\%norm);
 

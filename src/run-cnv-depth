@@ -340,6 +340,14 @@ sub bedcov_regions
 {
     my ($self,$outfile) = @_;
     $self->cmd(qq[mkdir -p $$self{outdir}/bedcov]);
+    # Tag baits and CLAMMS windows for the shared bedcov pass
+    #   input (headerless BED; annotations ignored):
+    #       chr1  100  110  # chr,beg0,end0 (end exclusive); bait
+    #       chr1  100  120  # window, from wins.bedcov
+    #   output (headerless TSV, exactly 4 columns):
+    #       chr1  100  110  b  # chr,beg0,end0,kind; b = bait, w = window
+    #       chr1  100  120  w
+    #   order: baits then windows; no sorting/merging
     my $cmd = qq[awk 'BEGIN {OFS="\\t"} {print \$1,\$2,\$3,"b"}' $$self{outdir}/baits.bed];
     if ( $$self{run}{clamms} ) { $cmd = qq[($cmd; awk 'BEGIN {OFS="\\t"} {print \$1,\$2,\$3,"w"}' $$self{wins}.bedcov)]; }
     $self->cmd(qq[$cmd > $outfile.part]);
@@ -351,6 +359,15 @@ sub bedcov
     my $regs = $self->bedcov_regions_file();
     my $raw  = $$self{run}{clamms} ? $$job{clamms_raw} : '';
     if ( $$self{run}{clamms} ) { $self->cmd(qq[mkdir -p $$self{outdir}/clamms/coverage]); }
+    # Split bedcov -c into bait counts and CLAMMS mean window depths
+    #   input:
+    #       chr1  100  110  b  250  3  # chr,beg0,end0,kind,depth_sum,nReads
+    #       chr1  100  120  w  400  5
+    #   output (headerless gzipped TSVs; original order within each kind):
+    #       chr1  100  110  250  3     # baits: chr,beg0,end0,depth_sum,nReads
+    #       1     100  120  20         # wins: chr,beg0,end0,avgDepth (%.6g)
+    #   windows: strip lowercase chr; avgDepth = depth_sum/(end0-beg0)
+    #   assumes: end0 > beg0; each requested kind nonempty (opens gzip)
     $self->cmd(
         $self->bedcov_command($regs,$bam,count_reads=>1) . qq[ | awk -v baits=$outfile.part -v wins=$raw.part 'BEGIN {OFS="\\t"}] .
         qq[ \$4=="b" {print \$1,\$2,\$3,\$5,\$6 | "gzip -c > " baits}] .
@@ -403,8 +420,17 @@ sub sample_depth
     $self->cmd(qq[touch $outfile]);
 }
 
-# Mean depth of chrX and chrY baits relative to the mean depth of autosomal baits. The output
-# is a single line with two columns: chrX ratio, chrY ratio (NA if there are no chrY baits)
+# Estimate X/Y depth relative to autosomes
+#   input (headerless bait profile):
+#       chr1  100  110  200  3  # chr,beg0,end0,depth_sum,nReads (unused)
+#       chrX  100  110  100  2
+#       chrY  100  110  50   1
+#   output (one headerless TSV row):
+#       0.5000  0.2500          # X/autosome depth,Y/autosome depth; NA if no Y
+#   depth: sum(depth_sum)/sum(end0-beg0); overlaps counted repeatedly
+#   chromosomes: strip chr (any case); uppercase X/Y, digits-only autosomes
+#   assumes: positive lengths, nonzero autosomal depth and total X length
+#   copy number: ratio * 2, applied by sex_check
 sub xratio
 {
     my ($self,$outfile,$job) = @_;
@@ -542,6 +568,16 @@ sub xhmm_depth
 {
     my ($self,$outfile,$job) = @_;
     $self->cmd(qq[mkdir -p $$self{outdir}/xhmm/depth]);
+    # Reorder bait depths to match the XHMM interval list
+    #   input (Picard interval_list; skip @ headers):
+    #       chr1  101  110  +  bait1  # chr,beg1,end1,strand,name (end inclusive)
+    #   input (stdin, shared bait profile):
+    #       chr1  100  110  250  3    # chr,beg0,end0,depth_sum,nReads
+    #   output (headerless TSV, interval-list order; passed to xhmm_table):
+    #       chr1  100  110  250       # chr,beg0,end0,depth_sum
+    #   assumes: nonempty interval_list; exact chr/beg0/end0 match after beg1-1
+    #   duplicates: profile = last wins; interval list = repeat rows
+    #   missing key: fail; extra profile keys: ignored
     $self->cmd(
         qq[zless $$job{bedcov} | awk 'BEGIN {OFS="\\t"} FNR==NR {if (\$0~/^\@/) next; tgt[++n]=\$1"\\t"(\$2-1)"\\t"\$3; next} {dp[\$1"\\t"\$2"\\t"\$3]=\$4}] .
         qq[ END {for (i=1; i<=n; i++) {if (!(tgt[i] in dp)) {print "No depth for "tgt[i] > "/dev/stderr"; exit 1} print tgt[i],dp[tgt[i]]}}' $$self{outdir}/xhmm/baits.txt.interval_list - | ] .
