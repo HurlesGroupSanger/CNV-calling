@@ -100,17 +100,16 @@ sub new
             CollectReadCounts => '',
         },
 
-        # Sex check: the copy numbers of chrX and chrY are estimated as twice the ratio of their mean bait
-        # depth to the mean autosomal bait depth, e.g. 1,1 in XY males, 2,0 in XX females, 2,1 in XXY. When
-        # a copy number is further than sex_cn_tolerance from an integer, the sample is considered uncertain.
-        # The sex is given by the presence of chrY. The results are written in sex-check.txt:
-        #   - MISMATCH  .. the sex given via -b does not match, the pipeline stops with an error, unless
-        #                  sex_mismatch is set to 'warn'. The sex can be corrected in the -b file and the
-        #                  pipeline rerun, the profiles are not recalculated.
-        #   - ANEUPLOIDY .. the sex matches, but the karyotype is not XX or XY, a warning only. Keep the
-        #                  sex as is so that the callers can detect the chrX aneuploidy.
-        #   - UNCERTAIN .. a warning only, e.g. a mosaic sample or no chrY baits and the chrX copy
-        #                  number other than 1 or 2
+        # Sex check: sex-check.txt reports raw X/autosome and Y/autosome mean-depth ratios.
+        # These ratios have no capture-bias correction and are not calibrated copy numbers.
+        # The existing classification heuristic doubles each ratio and checks whether it is within
+        # sex_cn_tolerance of an integer. Inferred sex and karyotype are heuristic labels:
+        #   - MISMATCH  .. the sex given via -b disagrees with the chrY heuristic; error unless
+        #                  sex_mismatch is 'warn'. Review the ratios and metadata before changing sex.
+        #   - ANEUPLOIDY .. the heuristic karyotype is not XX or XY; a warning requiring review.
+        #   - UNCERTAIN .. the ratios do not support a consistent heuristic classification;
+        #                  capture bias can cause this even when the supplied sex is correct.
+        # Rerunning refreshes the report using cached ratios without recalculating coverage.
         sex_cn_tolerance => ]. $$self{sex_cn_tolerance} .q[,
         sex_mismatch     => ']. $$self{sex_mismatch} .q[',
 
@@ -510,13 +509,19 @@ sub xratio
     rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
 }
 
-# Infer sex and karyotype from the chrX and chrY depth ratios and compare with the sex given via -b.
-# The output columns are
-#   sample, bname, given sex, inferred sex (M, F, or U if uncertain), karyotype ('.' if uncertain),
-#   chrX copy number, chrY copy number (NA if there are no chrY baits),
-#   status (ok, MISMATCH, ANEUPLOIDY, UNCERTAIN, or '.' if the sex was not given and the karyotype is XX or XY)
-# Without chrY baits XXY cannot be distinguished from XX, nor X from XY, therefore samples with chrX copy
-# number not matching the given sex are reported as uncertain rather than a mismatch.
+# Report raw chrX/chrY depth ratios and the existing sex/karyotype heuristic.
+#   input (job->{xratio}, one headerless TSV row from xratio):
+#       0.6600  0.2300  # X/autosome mean depth, Y/autosome mean depth
+#   output (sex-check.txt, TSV with header; example: given sex M):
+#       #sample bname given_sex inferred_sex karyotype X_autosome_depth_ratio Y_autosome_depth_ratio status
+#       S1      S1    M         U            .         0.6600                 0.2300                 UNCERTAIN
+#   ratios: reported directly, to four decimal places; Y is NA when there are no chrY baits
+#   classification: inferred sex (M/F/U), karyotype and status retain the existing heuristic;
+#       internally double the ratios and compare with integers using sex_cn_tolerance
+#   interpretation: raw ratios and heuristic labels have no capture-bias calibration;
+#       this report does not provide calibrated chromosome copy-number estimates
+# Without chrY baits the heuristic cannot distinguish XXY from XX, nor X from XY;
+# an X-based classification that disagrees with the given sex is reported as uncertain.
 sub sex_check
 {
     my ($self,$jobs,$outfile) = @_;
@@ -524,7 +529,7 @@ sub sex_check
     my @warn = ();
     my $tol = $$self{sex_cn_tolerance};
     open(my $out,'>',"$outfile.part") or $self->throw("$outfile.part: $!");
-    print $out join("\t",'#sample','bname','given_sex','inferred_sex','karyotype','chrX_cn','chrY_cn','status')."\n";
+    print $out join("\t",'#sample','bname','given_sex','inferred_sex','karyotype','X_autosome_depth_ratio','Y_autosome_depth_ratio','status')."\n";
     for my $job (@$jobs)
     {
         open(my $fh,'<',$$job{xratio}) or $self->throw("$$job{xratio}: $!");
@@ -534,6 +539,7 @@ sub sex_check
         chomp($line);
         my ($xratio,$yratio) = split(/\t/,$line);
 
+        # Preserve the existing classifier; these doubled ratios are internal proxies.
         my $xcn = 2*$xratio;
         my $nx  = int($xcn+0.5);
         my $xok = abs($xcn-$nx) <= $tol && $nx>0 ? 1 : 0;
@@ -558,7 +564,9 @@ sub sex_check
         my $given  = defined($$job{sex}) ? uc($$job{sex}) : '.';
         if ( $given ne 'M' && $given ne 'F' ) { $given = '.'; }
         my $status = '.';
-        my $desc   = "$$job{sample} (given sex $given, chrX cn ".sprintf("%.2f",$xcn).", chrY cn ".(defined $ycn ? sprintf("%.2f",$ycn) : 'NA').")";
+        my $xdepth_ratio = sprintf("%.4f",$xratio);
+        my $ydepth_ratio = $yratio ne 'NA' ? sprintf("%.4f",$yratio) : 'NA';
+        my $desc = "$$job{sample} (given sex $given, X/autosome depth ratio $xdepth_ratio, Y/autosome depth ratio $ydepth_ratio)";
         if ( defined $ycn && $inferred ne 'U' && $given ne '.' && $inferred ne $given )
         {
             $status = 'MISMATCH';
@@ -575,18 +583,18 @@ sub sex_check
             push @warn,"$desc .. uncertain";
         }
         elsif ( $given ne '.' ) { $status = 'ok'; }
-        print $out join("\t",$$job{sample},$$job{bname},$given,$inferred,$karyotype,sprintf("%.2f",$xcn),defined $ycn ? sprintf("%.2f",$ycn) : 'NA',$status)."\n";
+        print $out join("\t",$$job{sample},$$job{bname},$given,$inferred,$karyotype,$xdepth_ratio,$ydepth_ratio,$status)."\n";
     }
     close($out) or $self->throw("close failed: $outfile.part");
     rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
 
     if ( @warn )
     {
-        $self->warn("Unusual chrX/chrY copy numbers in ".scalar @warn." sample(s), keep the sex given by chrY so that the callers can detect chrX aneuploidies, see $outfile:\n\t".join("\n\t",@warn)."\n");
+        $self->warn("Uncertain or unusual chrX/chrY depth ratios under the uncalibrated sex/karyotype heuristic in ".scalar @warn." sample(s); review $outfile:\n\t".join("\n\t",@warn)."\n");
     }
     if ( !@mismatch ) { return; }
-    my $msg = "The sex given via -b does not match chrY in ".scalar @mismatch." sample(s), see $outfile:\n\t".join("\n\t",@mismatch)."\n";
-    if ( $$self{sex_mismatch} eq 'error' ) { $self->throw($msg . "Correct the -b file and rerun, or set sex_mismatch to 'warn'.\n"); }
+    my $msg = "The sex given via -b disagrees with the chrY depth heuristic in ".scalar @mismatch." sample(s), see $outfile:\n\t".join("\n\t",@mismatch)."\n";
+    if ( $$self{sex_mismatch} eq 'error' ) { $self->throw($msg . "Review the depth ratios and -b metadata before changing sex; set sex_mismatch to 'warn' to continue after review.\n"); }
     $self->warn($msg);
 }
 
