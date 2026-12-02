@@ -81,7 +81,7 @@ sub new
 
         # Number of samples in the reference panel used to estimate typical read depth.
         # The pipeline builds this panel separately for each sample, selecting those most similar
-        # to the current one.
+        # to the current one, up to the number of other samples available.
         nref_smpl => ]. $$self{nref_smpl} .q[,
 
         # The minimum sequence span used to calculate each window's GC content.
@@ -385,6 +385,8 @@ sub select_ref_panels
 {
     my ($self,$outdir,$jobs) = @_;
 
+    $self->throw('CLAMMS reference panel selection requires at least two samples') if @$jobs < 2;
+
     $self->merge_metrics("$$self{outdir}/merged_metrics.txt",$jobs);
 
     open(my $fh,'>',"$$self{outdir}/ref-panels.r") or $self->throw("$$self{outdir}/ref-panels.r: $!");
@@ -408,7 +410,7 @@ sub select_ref_panels
             dat.scaled <- subset(dat.scaled, select=-drop)
 
         # Get k-nearest neighbors for each sample
-        k.param <- $$self{nref_smpl}
+        k.param <- min($$self{nref_smpl}, nrow(dat.scaled) - 1)
         knns <- get.knn(dat.scaled[,c(seq(3,ncol(dat.scaled)))],k=k.param,algorithm="kd_tree")
 
         # Generate a single file for each sample listing its k-nearest neighbor sample IDs
