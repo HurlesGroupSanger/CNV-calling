@@ -249,7 +249,7 @@ sub read_jobs
     my ($self) = @_;
     my $bnames = {};
     my @jobs = ();
-    open(my $fh,'<',$$self{bam_sample_sex}) or $self->throw("$$self{bam_sample_sex}: $!");
+    my $fh = $self->open_text($$self{bam_sample_sex});
     while (my $line=<$fh>)
     {
         chomp($line);

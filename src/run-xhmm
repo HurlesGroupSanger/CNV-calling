@@ -239,7 +239,7 @@ sub run_cmd
 sub annotate_gc
 {
     my ($self,$outfile) = @_;
-    $self->cmd(qq[cp $$self{baits} $$self{outdir}/baits.bed]);
+    $self->cmd(qq[gzip -cdf $$self{baits} > $$self{outdir}/baits.bed]);
     $self->cmd(qq[$$self{gatk} AnnotateIntervals -L $$self{outdir}/baits.bed -R $$self{fa_ref} -imr OVERLAPPING_ONLY -O $outfile.part],java_err_file=>"$outfile.java_log");
     $self->cmd(
         qq[cat $outfile.part | grep -v ^@ | tail -n +2 | awk '{printf "%s:%s-%s\\t%s\\n",\$1,\$2,\$3,\$4}' > $outfile.partx] .
@@ -283,7 +283,7 @@ sub read_jobs
     my ($self) = @_;
     my $bnames = {};
     my @jobs = ();
-    open(my $fh,'<',$$self{bam_sample_sex}) or $self->throw("$$self{bam_sample_sex}: $!");
+    my $fh = $self->open_text($$self{bam_sample_sex});
     while (my $line=<$fh>)
     {
         chomp($line);
@@ -508,6 +508,7 @@ sub run_xhmm_batch
     my ($self,$outfile,$dir,$jobs) = @_;
 
     $self->cmd("mkdir -p $dir");
+    $self->cmd("gzip -cdf $$self{xhmm_params} > $dir/params.txt.part && mv $dir/params.txt.part $dir/params.txt");
     $self->merge_gatk_depths("$dir/DATA.RD.txt",$jobs);
     my $filters = $self->resolve_xhmm_depth_filters($dir);
 
@@ -556,7 +557,7 @@ sub run_xhmm_batch
 
     # Discover CNVs in normalized data
     $cmd =
-        qq[$$self{xhmm} --discover -p $$self{xhmm_params}] .
+        qq[$$self{xhmm} --discover -p $dir/params.txt] .
         qq[ -r $dir/DATA.PCA_normalized.filtered.sample_zscores.RD.txt] .
         qq[ -R $dir/DATA.same_filtered.RD.txt] .
         qq[ -c $dir/DATA.xcnv -a $dir/DATA.aux_xcnv -s $dir/DATA] .
@@ -565,7 +566,7 @@ sub run_xhmm_batch
 
     # Genotypes discovered CNVs in all samples:
     $cmd =
-        qq[$$self{xhmm} --genotype -p $$self{xhmm_params}] .
+        qq[$$self{xhmm} --genotype -p $dir/params.txt] .
         qq[ -r $dir/DATA.PCA_normalized.filtered.sample_zscores.RD.txt -R $dir/DATA.same_filtered.RD.txt] .
         qq[ -g $dir/DATA.xcnv -F $$self{fa_ref}] .
         qq[ -v $dir/DATA.vcf.part] .

@@ -188,7 +188,7 @@ sub run_python
 sub read_text
 {
     my ($self,$file) = @_;
-    open(my $fh,'<',$file) or $self->throw("$file: $!");
+    my $fh = $self->open_text($file);
     my $text = do { local $/; <$fh> };
     close($fh) or $self->throw("close failed: $file");
     return defined($text) ? $text : '';
@@ -404,7 +404,7 @@ sub preprocess
 sub annotate
 {
     my ($self,$outfile,$intervals) = @_;
-    if ( defined($$self{bed_annots}) ) { $self->cmd("cp $$self{bed_annots} $outfile.part"); }
+    if ( defined($$self{bed_annots}) ) { $self->cmd("gzip -cdf $$self{bed_annots} > $outfile.part"); }
     else
     {
         my $extra = $self->options('AnnotateIntervals');
@@ -500,7 +500,7 @@ sub batch_jobs
 sub read_jobs
 {
     my ($self) = @_;
-    open(my $fh,'<',$$self{bam_sample_sex}) or $self->throw("$$self{bam_sample_sex}: $!");
+    my $fh = $self->open_text($$self{bam_sample_sex});
     my (@jobs,%names,%samples);
     while (my $line=<$fh>)
     {

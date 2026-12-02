@@ -282,7 +282,7 @@ sub read_jobs
     my ($self) = @_;
     my $bnames = {};
     my @jobs = ();
-    open(my $fh,'<',$$self{bam_sample_sex}) or $self->throw("$$self{bam_sample_sex}: $!");
+    my $fh = $self->open_text($$self{bam_sample_sex});
     while (my $line=<$fh>)
     {
         chomp($line);
@@ -418,9 +418,7 @@ sub generate_features_add_gc
     #   4   1   18699   19270   0.59    -152.55 109.85
 
     # convention used by the fasta reference: chr1 vs 1
-    my $chr_prefix = '';
-    my $fst_line = (`head $$self{fa_ref}`)[0];
-    if ( $fst_line=~/^>(chr)/i ) { $chr_prefix = $1; }
+    my $chr_prefix = $self->ref_chr_prefix();
 
     open(my $in,'<',$infile) or $self->throw("$infile: $!");
     open(my $out,'>',"$outfile.part") or $self->throw("$outfile.part: $!");
@@ -947,9 +945,7 @@ sub merge_batches
     my ($self,$outfile,$jobs) = @_;
 
     # convention used by the fasta reference: chr1 vs 1
-    my $chr_prefix = undef;
-    my $fst_line = (`head $$self{fa_ref}`)[0];
-    if ( $fst_line=~/^>(chr)/i ) { $chr_prefix = $1; }
+    my $chr_prefix = $self->ref_chr_prefix();
 
     open(my $fh,"| gzip -c > $$self{outdir}/convex.txt.gz") or $self->throw("gzip -c > $$self{outdir}/convex.txt.gz: $!");
     print $fh '#'.join("\t",qw(chr beg end sample type qual nprobes))."\n";

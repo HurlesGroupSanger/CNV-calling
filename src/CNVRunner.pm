@@ -5,6 +5,16 @@ use warnings;
 use Cwd qw(abs_path);
 use POSIX qw(ceil isfinite);
 
+# Read user-supplied text by content, accepting both gzip and plain files.
+# Callers must close the handle and check the decompressor's exit status.
+sub open_text
+{
+    my ($self,$file) = @_;
+    $self->throw("Cannot read $file: $!") unless -r $file;
+    open(my $fh,'-|','gzip','-cdf','--',$file) or $self->throw("gzip -cdf $file: $!");
+    return $fh;
+}
+
 # Shared commands for both run-cnv-depth and the individual callers. Keep read
 # filtering and profile formats here so cached and directly computed depths agree.
 # Command builders leave staging, scheduling and validation to the caller.
@@ -156,7 +166,7 @@ sub ref_chr_prefix
 {
     my ($self) = @_;
     if ( !-r $$self{fa_ref} ) { $self->throw("Cannot read reference: $$self{fa_ref}"); }
-    my $line = `zless $$self{fa_ref} | head -1`;
+    my $line = `gzip -cdf $$self{fa_ref} | head -1`;
     if ( !defined($line) or $line !~ /^>/ ) { $self->throw("Expected a FASTA header in $$self{fa_ref}"); }
     return $line=~/^>(chr)/i ? $1 : '';
 }
