@@ -30,8 +30,54 @@ check_commands()
     done
     return $missing
 }
+
+# Load every required R package and report all failures before any downloads or writes.
+# A package can be installed but unusable because a dependency or shared library is missing.
+check_r_packages()
+{
+    local pkg diagnostic diagnostic_line missing=0 need_exomedepth=0 separator
+    local -a cran_packages=()
+    for pkg in "$@"; do
+        if ! diagnostic=$(Rscript -e 'suppressPackageStartupMessages(library(commandArgs(trailingOnly=TRUE)[1], character.only=TRUE))' "$pkg" 2>&1); then
+            if [ "$missing" -eq 0 ]; then
+                echo "Missing or unusable R package dependencies:" >&2
+            fi
+            missing=1
+            printf '  %s:\n' "$pkg" >&2
+            while IFS= read -r diagnostic_line; do
+                printf '    %s\n' "$diagnostic_line" >&2
+            done <<< "$diagnostic"
+            if [ "$pkg" = "ExomeDepth" ]; then
+                need_exomedepth=1
+            else
+                cran_packages+=("$pkg")
+            fi
+        fi
+    done
+    if [ "$missing" -eq 0 ]; then return 0; fi
+
+    printf '\nRscript used: %s\n' "$(command -v Rscript)" >&2
+    Rscript -e 'cat(R.version.string, "\nR library search paths:\n", paste0("  ", .libPaths(), collapse="\n"), "\n", sep="")' >&2
+    echo "Install or repair these packages in the same R environment, then rerun the installer." >&2
+    if [ "${#cran_packages[@]}" -gt 0 ]; then
+        printf "  Rscript -e 'install.packages(c(" >&2
+        separator=''
+        for pkg in "${cran_packages[@]}"; do
+            printf '%s"%s"' "$separator" "$pkg" >&2
+            separator=', '
+        done
+        printf "), repos=\"https://cloud.r-project.org\")'\n" >&2
+    fi
+    if [ "$need_exomedepth" -eq 1 ]; then
+        echo "ExomeDepth is archived on CRAN; install from the upstream repository with Bioconductor dependencies:" >&2
+        echo "  Rscript -e 'if (!requireNamespace(\"BiocManager\", quietly=TRUE)) install.packages(\"BiocManager\", repos=\"https://cloud.r-project.org\"); BiocManager::install(\"vplagnol/ExomeDepth\", ask=FALSE, update=FALSE)'" >&2
+        echo "  https://github.com/vplagnol/ExomeDepth" >&2
+    fi
+    echo "If the packages are already installed elsewhere, activate that R module/environment or configure R_LIBS_USER." >&2
+    return 1
+}
 check_commands git realpath perl java Rscript bedtools python3 patch awk sed sort grep head tail cut gzip gunzip zless less cat cp mv rm mkdir dirname touch || exit 1
-Rscript -e 'library(FNN); library(ExomeDepth)' || exit 1
+check_r_packages FNN ExomeDepth mgcv || exit 1
 java -version >/dev/null 2>&1 || exit 1
 bedtools --version >/dev/null 2>&1 || exit 1
 
@@ -66,6 +112,13 @@ if [ $download_main = "1" ] && [ ! -e "CNV-calling" ]; then
 fi
 if [ $download_main = "1" ]; then dir="$dst_dir/CNV-calling"; fi
 set +e
+
+# Keep a default parameter file even when XHMM is supplied by an external module.
+# run-xhmm falls back to this copy if params.txt is absent beside the real executable.
+if [ ! -r "$dir/resources/xhmm/params.txt" ] || [ ! -s "$dir/resources/xhmm/params.txt" ]; then
+    echo "Missing bundled XHMM parameters: $dir/resources/xhmm/params.txt; update the cnv-calling checkout." >&2
+    exit 1
+fi
 
 # - vr-runner pipeline
 perl -MRunner -e1 2>/dev/null
@@ -176,6 +229,12 @@ perl -MRunner -e1 || exit 1
 samtools bedcov 2>&1 | grep -q -- '-c ' || exit 1
 annot-tsv --version >/dev/null 2>&1 || exit 1
 xhmm --version >/dev/null 2>&1 || exit 1
-echo "Configure Picard/GATK commands and reference files before running; XHMM uses its bundled params.txt by default."
+if ! xhmm_params_diagnostic=$(xhmm --printHMM -p "$dir/resources/xhmm/params.txt" 2>&1); then
+    echo "XHMM cannot load the bundled parameters: $dir/resources/xhmm/params.txt" >&2
+    printf '%s\n' "$xhmm_params_diagnostic" >&2
+    exit 1
+fi
+echo "XHMM fallback parameters: $dir/resources/xhmm/params.txt (used when params.txt is absent beside the executable)."
+echo "Configure Picard/GATK commands and reference files before running."
 echo "Runner defaults to LSF; use +local for serial execution or +js slurm for SLURM."
 
