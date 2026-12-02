@@ -41,7 +41,7 @@ sub new
     $$self{gatk}        = 'gatk --java-options "-Xmx500m"';
     $$self{picard}      = undef;
     $$self{xhmm}        = 'xhmm';
-    $$self{xhmm_params} = undef;
+    $$self{xhmm_params} = $ENV{XHMM_PARAMS} || 'params.txt';
     $$self{xhmm_r}      = 'R_functions';
     $$self{rscript}     = 'Rscript';
     $$self{samtools}    = 'samtools';
@@ -60,9 +60,9 @@ sub new
         memstep => 2_000,         # extra job memory requested after a Java OOM
         xhmm     => ']. $$self{xhmm} .q[',
         xhmm_r   => ']. $$self{xhmm_r} .q[',
-        # Use XHMM_PARAMS exported by the installer, or params.txt beside the real
-        # xhmm executable. Set an explicit path to override either choice.
-        xhmm_params => undef,
+
+        # Shipped with xhmm distribution
+        xhmm_params => ']. $$self{xhmm_params} .q[',
 
         # Depth filters: a nonnegative number (fixed), 'auto', or undef (disabled).
         # D is the batch median sample mean over autosomal targets passing size/GC filters.
@@ -130,19 +130,6 @@ sub parse_args
     if ( !exists($$self{baits}) ) { $self->throw("Expected the -r option."); }
     $self->validate_xhmm_depth_filters;
 
-    if ( !defined($$self{xhmm_params}) )
-    {
-        if ( defined($ENV{XHMM_PARAMS}) && length($ENV{XHMM_PARAMS}) )
-        {
-            $$self{xhmm_params} = $ENV{XHMM_PARAMS};
-        }
-        else
-        {
-            my ($xhmm) = $self->cmd("command -v $$self{xhmm}");
-            chomp($xhmm);
-            $$self{xhmm_params} = dirname(abs_path($xhmm)).'/params.txt';
-        }
-    }
     if ( !-r $$self{xhmm_params} || !-s $$self{xhmm_params} )
     {
         $self->throw("Cannot read XHMM parameters (file must be nonempty): $$self{xhmm_params}; set xhmm_params to a readable parameter file");
