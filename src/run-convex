@@ -45,6 +45,10 @@ sub new
     $$self{corr_blocks} = 10;
     $$self{swa}         = undef;
     $$self{swa_args}    = '-b 0';
+    $$self{swa_p}       = 2;
+    $$self{swa_tdel}    = 5;
+    $$self{swa_tdup}    = 5;
+    $$self{swa_dv}      = 0.5;
     $$self{iget}        = undef;
     $$self{stage_dir}   = undef;
     $$self{depth_dir}   = undef;
@@ -96,7 +100,16 @@ sub new
         swa      => undef,
         swa_args => ']. $$self{swa_args} .q[',
 
-        # Uncomment if default farm limits are exceeded
+        # Per-probe noise penalty (p is a tuning parameter, not a statistical p-value).
+        # Historical kit guidance: DDD exome+ p=2, Agilent V3 p=3; V1 p=3.5-4 was
+        # not extensively tested.
+        swa_p => ]. $$self{swa_p} .q[,
+
+        # Report calls with raw_score / num_probes^swa_dv >= the DEL or DUP threshold.
+        # All four scoring settings must be finite nonnegative numbers.
+        swa_tdel => ]. $$self{swa_tdel} .q[,
+        swa_tdup => ]. $$self{swa_tdup} .q[,
+        swa_dv   => ]. $$self{swa_dv} .q[,
 
     ]."\n";
 
@@ -127,6 +140,8 @@ sub parse_args
     if ( !exists($$self{outdir}) ) { $self->throw("Expected the -o option."); }
     if ( !exists($$self{bam_sample_sex}) ) { $self->throw("Expected the -b option."); }
     if ( !exists($$self{baits}) ) { $self->throw("Expected the -r option."); }
+
+    $self->validate_swa_scoring();
 
     if ( !defined $$self{swa} ) { $$self{swa} = "$$self{convex}/exec/swa"; }
     if ( !-x $$self{swa} ) { $self->throw("The swa executable not found, run `make` in $$self{convex}/exec: $$self{swa}\n"); }
@@ -740,6 +755,19 @@ sub round2
     return $lo/100;
 }
 
+sub validate_swa_scoring
+{
+    my ($self) = @_;
+    for my $name (qw(swa_p swa_tdel swa_tdup swa_dv))
+    {
+        my $value = $$self{$name};
+        $self->throw("$name must be a finite nonnegative number")
+            unless defined($value) && !ref($value)
+                && $value =~ /^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/
+                && POSIX::isfinite(0+$value) && $value >= 0;
+    }
+}
+
 # Call CNVs with the Smith-Waterman algorithm (CoNVex/exec/swa), the same as CoNVex/R/SWCNV.R with its
 # helper functions GetCentroBoundaries.R and GetCNVStartEnd.R:
 #   - swa is run on each chromosome arm separately, once for gains and once for losses. An arm spans
@@ -753,13 +781,8 @@ sub swa_calls
 {
     my ($self,%args) = @_;
 
-    my %par =
-    (
-        p    => 2,      # p value for Smith-Waterman algorithm
-        tdel => 5,      # t value threshold CoNVex score (s) for the selection of deletion calls
-        tdup => 5,      # t value threshold CoNVex score (s) for the selection of duplication calls
-        dv   => 0.5,    # convex_score/(num_probes^dv) >= t is used for selecting CNV calls
-    );
+    $self->validate_swa_scoring();
+    my %par = map { $_ => $$self{"swa_$_"} } qw(p tdel tdup dv);
     my $cen = $self->read_centromeres();
 
     # Read the probes and write one swa input file per chromosome: chr, start, EWS. The columns of the
