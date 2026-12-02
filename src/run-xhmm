@@ -60,7 +60,9 @@ sub new
         memstep => 2_000,         # extra job memory requested after a Java OOM
         xhmm     => ']. $$self{xhmm} .q[',
         xhmm_r   => ']. $$self{xhmm_r} .q[',
-        xhmm_params => undef,    # use params.txt beside the xhmm executable
+        # Use XHMM_PARAMS exported by the installer, or params.txt beside the real
+        # xhmm executable. Set an explicit path to override either choice.
+        xhmm_params => undef,
 
         # Depth filters: a nonnegative number (fixed), 'auto', or undef (disabled).
         # D is the batch median sample mean over autosomal targets passing size/GC filters.
@@ -130,11 +132,21 @@ sub parse_args
 
     if ( !defined($$self{xhmm_params}) )
     {
-        my ($xhmm) = $self->cmd("command -v $$self{xhmm}");
-        chomp($xhmm);
-        $$self{xhmm_params} = dirname(abs_path($xhmm)).'/params.txt';
+        if ( defined($ENV{XHMM_PARAMS}) && length($ENV{XHMM_PARAMS}) )
+        {
+            $$self{xhmm_params} = $ENV{XHMM_PARAMS};
+        }
+        else
+        {
+            my ($xhmm) = $self->cmd("command -v $$self{xhmm}");
+            chomp($xhmm);
+            $$self{xhmm_params} = dirname(abs_path($xhmm)).'/params.txt';
+        }
     }
-    if ( !-r $$self{xhmm_params} ) { $self->throw("Cannot read XHMM parameters: $$self{xhmm_params}"); }
+    if ( !-r $$self{xhmm_params} || !-s $$self{xhmm_params} )
+    {
+        $self->throw("Cannot read XHMM parameters (file must be nonempty): $$self{xhmm_params}; set xhmm_params to a readable parameter file");
+    }
 
     $self->set_temp_dir($$self{outdir});
 }

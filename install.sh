@@ -113,13 +113,6 @@ fi
 if [ $download_main = "1" ]; then dir="$dst_dir/CNV-calling"; fi
 set +e
 
-# Keep a default parameter file even when XHMM is supplied by an external module.
-# run-xhmm falls back to this copy if params.txt is absent beside the real executable.
-if [ ! -r "$dir/resources/xhmm/params.txt" ] || [ ! -s "$dir/resources/xhmm/params.txt" ]; then
-    echo "Missing bundled XHMM parameters: $dir/resources/xhmm/params.txt; update the cnv-calling checkout." >&2
-    exit 1
-fi
-
 # - vr-runner pipeline
 perl -MRunner -e1 2>/dev/null
 if [ "$?" != "0" ]; then
@@ -229,12 +222,49 @@ perl -MRunner -e1 || exit 1
 samtools bedcov 2>&1 | grep -q -- '-c ' || exit 1
 annot-tsv --version >/dev/null 2>&1 || exit 1
 xhmm --version >/dev/null 2>&1 || exit 1
-if ! xhmm_params_diagnostic=$(xhmm --printHMM -p "$dir/resources/xhmm/params.txt" 2>&1); then
-    echo "XHMM cannot load the bundled parameters: $dir/resources/xhmm/params.txt" >&2
+
+# Find params.txt supplied by the selected XHMM installation, resolving binary symlinks.
+#   source checkout:  XHMM/xhmm             + XHMM/params.txt
+#   bin installation: XHMM/bin/xhmm         + XHMM/params.txt
+#   shared data:      PREFIX/bin/xhmm       + PREFIX/share/xhmm/params.txt
+# XHMM_PARAMS can identify a different installation layout. Export the original file
+# through setenv.sh so run-xhmm uses the same parameters that are checked here.
+xhmm_executable=$(realpath "$(command -v xhmm)") || exit 1
+xhmm_binary_dir=$(dirname "$xhmm_executable")
+xhmm_parameter_candidates=("$xhmm_binary_dir/params.txt")
+if [ "${xhmm_binary_dir##*/}" = "bin" ]; then
+    xhmm_parameter_candidates+=(
+        "$xhmm_binary_dir/../params.txt"
+        "$xhmm_binary_dir/../share/xhmm/params.txt"
+    )
+fi
+xhmm_params=${XHMM_PARAMS:-}
+if [ -z "$xhmm_params" ]; then
+    for candidate in "${xhmm_parameter_candidates[@]}"; do
+        if [ -e "$candidate" ] || [ -L "$candidate" ]; then
+            xhmm_params=$candidate
+            break
+        fi
+    done
+fi
+if [ -z "$xhmm_params" ]; then
+    echo "Cannot find params.txt from the XHMM installation: $xhmm_executable" >&2
+    printf '  Checked: %s\n' "${xhmm_parameter_candidates[@]}" >&2
+    echo "Set XHMM_PARAMS to the parameter file supplied with this XHMM installation and rerun the installer." >&2
+    exit 1
+fi
+if [ ! -r "$xhmm_params" ] || [ ! -s "$xhmm_params" ]; then
+    echo "Cannot read XHMM parameters (file must be nonempty): $xhmm_params" >&2
+    exit 1
+fi
+xhmm_params=$(realpath "$xhmm_params") || exit 1
+if ! xhmm_params_diagnostic=$(xhmm --printHMM -p "$xhmm_params" 2>&1); then
+    echo "XHMM cannot load its parameters: $xhmm_params" >&2
     printf '%s\n' "$xhmm_params_diagnostic" >&2
     exit 1
 fi
-echo "XHMM fallback parameters: $dir/resources/xhmm/params.txt (used when params.txt is absent beside the executable)."
+printf 'export XHMM_PARAMS=%q\n' "$xhmm_params" >> "$dst_dir/setenv.sh"
+echo "XHMM parameters: $xhmm_params (exported as XHMM_PARAMS in $dst_dir/setenv.sh)."
 echo "Configure Picard/GATK commands and reference files before running."
 echo "Runner defaults to LSF; use +local for serial execution or +js slurm for SLURM."
 

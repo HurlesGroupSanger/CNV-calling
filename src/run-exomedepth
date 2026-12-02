@@ -37,9 +37,9 @@ sub new
     $$self{calls_per_job} = undef;
     $$self{_sampleconf} = q[
 
-        # ExomeDepth can be installed with
-        #   if (!require("BiocManager", quietly = TRUE)) install.packages("BiocManager")
-        #   BiocManager::install("ExomeDepth")
+        # ExomeDepth is archived on CRAN; install the upstream package and its dependencies with
+        #   if (!requireNamespace("BiocManager", quietly=TRUE)) install.packages("BiocManager", repos="https://cloud.r-project.org")
+        #   BiocManager::install("vplagnol/ExomeDepth", ask=FALSE, update=FALSE)
         #
         # Documentation and relevant papers
         #   https://cran.r-project.org/web/packages/ExomeDepth/vignettes/ExomeDepth-vignette.pdf
