@@ -27,6 +27,7 @@ use base qw(CNVRunner);
 use strict;
 use warnings;
 use POSIX ();
+use Scalar::Util qw(looks_like_number);
 
 sub new
 {
@@ -86,7 +87,8 @@ sub new
         # See also https://genome.ucsc.edu/cgi-bin/hgTables?db=hg38&hgta_group=map&hgta_track=gap&hgta_table=gap&hgta_doSchema=describe+table+schema
         centromeres => ']. $$self{centromeres} .q[',
 
-        # Use this many top correlated samples to determine median expected depth
+        # Use up to this many top correlated other samples to determine median expected depth.
+        # At least one reference is required; chrX requires a same-sex reference.
         nR2_samples => ]. $$self{nR2_samples} .q[,
 
         # Depth correlations between all samples are calculated in this many parallel jobs. Each
@@ -102,7 +104,7 @@ sub new
 
         # Per-probe noise penalty (p is a tuning parameter, not a statistical p-value).
         # Historical kit guidance: DDD exome+ p=2, Agilent V3 p=3; V1 p=3.5-4 was
-        # not extensively tested.
+        # not extensively tested. Validate these choices with the current swa implementation.
         swa_p => ]. $$self{swa_p} .q[,
 
         # Report calls with raw_score / num_probes^swa_dv >= the DEL or DUP threshold.
@@ -110,6 +112,8 @@ sub new
         swa_tdel => ]. $$self{swa_tdel} .q[,
         swa_tdup => ]. $$self{swa_tdup} .q[,
         swa_dv   => ]. $$self{swa_dv} .q[,
+
+        # Uncomment if default farm limits are exceeded
 
     ]."\n";
 
@@ -142,6 +146,8 @@ sub parse_args
     if ( !exists($$self{baits}) ) { $self->throw("Expected the -r option."); }
 
     $self->validate_swa_scoring();
+    $self->throw('nR2_samples must be a positive integer')
+        unless defined($$self{nR2_samples}) && !ref($$self{nR2_samples}) && $$self{nR2_samples} =~ /^[1-9]\d*$/;
 
     if ( !defined $$self{swa} ) { $$self{swa} = "$$self{convex}/exec/swa"; }
     if ( !-x $$self{swa} ) { $self->throw("The swa executable not found, run `make` in $$self{convex}/exec: $$self{swa}\n"); }
@@ -170,6 +176,8 @@ sub main
     $self->spawn('make_convex_regions',$$self{regions});
     $self->spawn('make_baits',$$self{regions_bed});
     $self->wait;
+
+    $self->validate_convex_reference_cohort($jobs);
 
     # Calls UNAFold if 'features' key is not defined
     $self->generate_features("$$self{outdir}/features.txt");
@@ -505,6 +513,90 @@ sub correlations
     $self->cmd(qq[touch $outfile]);
 }
 
+sub validate_convex_reference_cohort
+{
+    my ($self,$jobs) = @_;
+    $self->throw('CoNVex requires at least two samples for reference selection') if @$jobs < 2;
+    open(my $fh,'<',$$self{regions}) or $self->throw("$$self{regions}: $!");
+    my $has_chrX = 0;
+    while (my $line=<$fh>)
+    {
+        my ($chr) = split(/\s+/,$line);
+        $has_chrX = 1 if defined($chr) && $chr =~ /^(?:chr)?X$/;
+    }
+    close($fh) or $self->throw("close failed: $$self{regions}: $!");
+    $$self{convex_has_chrX} = $has_chrX;
+    return unless $has_chrX;
+
+    my %sex_counts;
+    for my $job (@$jobs)
+    {
+        my $sex = uc($$job{sex} // '');
+        $self->throw("Expected sex M or F for $$job{bname} when chrX is targeted") unless $sex =~ /^[MF]$/;
+        $sex_counts{$sex}++;
+    }
+    for my $job (@$jobs)
+    {
+        $self->throw("No other same-sex chrX reference for $$job{bname} (sex $$job{sex})")
+            if $sex_counts{uc($$job{sex})} < 2;
+    }
+}
+
+# Select reference samples for autosomes and same-sex references for chrX (example: target male).
+#   input (correlations.txt, headerless TSV; rows may be in any order):
+#       target.gz  M  1.00  25  # depth_file,sex,correlation,mean_autosomal_depth
+#       ref1.gz    M  0.98  30
+#       ref2.gz    F  0.97  28
+#   output (hash reference):
+#       autosomes => [ref1.gz, ref2.gz]
+#       chrX      => [ref1.gz]            # empty when chrX is not targeted
+#       norm      => {target.gz=>25, ref1.gz=>30, ref2.gz=>28}
+#   selection:
+#       exclude the target by depth-file identity, wherever its row occurs
+#       each panel has up to nR2_samples paths, correlation descending; ties by path
+#       references need finite correlations and positive finite mean autosomal depths
+#       require at least one autosomal reference and, when targeted, one same-sex chrX reference
+#   assumes: four tab-separated fields; unique depth-file paths matching job->{depth} exactly;
+#       the target row is present with a positive finite mean depth; sex matching ignores case
+sub select_convex_references
+{
+    my ($self,$file,$job) = @_;
+    open(my $fh,'<',$file) or $self->throw("$file: $!");
+    my (@candidates,%norm,%seen);
+    while (my $line=<$fh>)
+    {
+        chomp($line);
+        my @fields = split(/\t/,$line,-1);
+        $self->throw("Expected four correlation columns in $file: $line") unless @fields == 4;
+        my ($depth,$sex,$cor,$mean) = @fields;
+        $self->throw("Duplicate depth profile in $file: $depth") if $seen{$depth}++;
+        my $usable_mean = looks_like_number($mean) && POSIX::isfinite(0+$mean) && $mean > 0;
+        if ( $depth eq $$job{depth} )
+        {
+            $self->throw("No usable mean autosomal depth for $$job{bname}: $depth") unless $usable_mean;
+            $norm{$depth} = 0+$mean;
+            next;
+        }
+        next unless $usable_mean && looks_like_number($cor) && POSIX::isfinite(0+$cor);
+        $norm{$depth} = 0+$mean;
+        push @candidates,[$depth,uc($sex),0+$cor];
+    }
+    close($fh) or $self->throw("close failed: $file: $!");
+    $self->throw("Target depth profile missing from $file: $$job{depth}") unless exists($norm{$$job{depth}});
+    @candidates = sort { $$b[2] <=> $$a[2] || $$a[0] cmp $$b[0] } @candidates;
+    my @auto = map { $$_[0] } @candidates;
+    splice(@auto,$$self{nR2_samples}) if @auto > $$self{nR2_samples};
+    $self->throw("No usable autosomal references for $$job{bname} in $file") unless @auto;
+    my @chrX;
+    if ( $$self{convex_has_chrX} )
+    {
+        @chrX = map { $$_[0] } grep { $$_[1] eq uc($$job{sex}) } @candidates;
+        splice(@chrX,$$self{nR2_samples}) if @chrX > $$self{nR2_samples};
+        $self->throw("No usable same-sex chrX references for $$job{bname} (sex $$job{sex}) in $file") unless @chrX;
+    }
+    return {autosomes=>\@auto,chrX=>\@chrX,norm=>\%norm};
+}
+
 # On input takes N files ($args{files}), the first is the target file and the rest are the most correlated
 # samples. For each site take the median value and calculate log2 of the target vs median. Filter by
 # chromosome: the most correlated samples were selected from samples with the same sex for chrX ($args{expr})
@@ -518,6 +610,8 @@ sub calc_log2r
     my $files  = $args{files};
     my $expr   = $args{chr_expr};
     my $norm   = $args{norm};
+    $self->throw('CoNVex ratios require a target and at least one reference') unless @$files >= 2;
+    $self->throw("Target depth profile cannot be its own reference: $$files[0]") if grep { $_ eq $$files[0] } @$files[1..$#$files];
     my @fhs = ();
     my @scale = ();
     for (my $i=0; $i<@$files; $i++)
@@ -571,6 +665,8 @@ sub call_cnvs
 {
     my ($self,$outdir,$job) = @_;
 
+    my $correlations = "$$self{outdir}/correlations/$$job{bname}.txt";
+    my $refs = $self->select_convex_references($correlations,$job);
     my $dir = "$outdir.part";
     $self->cmd("mkdir -p $dir");
 
@@ -598,34 +694,17 @@ sub call_cnvs
     #   scripts/convex.execute.R    generate_l2_file
     #   scripts/convex.master.R
     #   scripts/convex.config.R
-    $self->cmd(qq[cp $$self{outdir}/correlations/$$job{bname}.txt $dir/correlations.txt]);
+    $self->cmd(qq[cp $correlations $dir/correlations.txt]);
 
-    # For each position get the median value across the N=25 samples, do autosomal and sex chromosomes separately
+    # For each position use the selected reference median (up to nR2_samples, default 25),
+    # separately for autosomes and chrX; the chrX panel contains only same-sex references.
     open(my $fh,"| gzip -c > $dir/log2r.txt.gz") or $self->throw("gzip -c > $dir/log2r.txt.gz: $!");
 
-    # mean autosomal depths for normalization
-    my %norm = ();
-    for my $line (`cat $dir/correlations.txt`)
+    $self->calc_log2r(out_fh=>$fh,files=>[$$job{depth},@{$$refs{autosomes}}],chr_expr=>qr/^[0-9]+$/,norm=>$$refs{norm});
+    if ( $$self{convex_has_chrX} )
     {
-        chomp($line);
-        my ($file,$sex,$cor,$mean) = split(/\t/,$line);
-        $norm{$file} = $mean;
+        $self->calc_log2r(out_fh=>$fh,files=>[$$job{depth},@{$$refs{chrX}}],chr_expr=>qr/^X$/,norm=>$$refs{norm});
     }
-
-    # autosomal chromosomes, use all samples
-    my @files = grep {chomp} `cat $dir/correlations.txt | sort -k3,3gr | cut -f1 | tail -n +2 | head -$$self{nR2_samples}`;
-    $self->calc_log2r(out_fh=>$fh,files=>[$$job{depth},@files],chr_expr=>qr/^[0-9]+$/,norm=>\%norm);
-
-    # Select same-sex reference samples for chrX (example: target male)
-    #   input (correlations.txt, headerless TSV):
-    #       target.gz  M  1.00  25  # depth_file,sex,correlation,mean_autosomal_depth
-    #       ref1.gz    M  0.98  30
-    #       ref2.gz    F  0.97  28
-    #   output:
-    #       ref1.gz                 # up to nR2_samples paths, correlation descending
-    #   assumes: case-matching sex; no whitespace in fields; first match = target
-    @files = grep {chomp} `cat $dir/correlations.txt | sort -k3,3gr | awk '\$2=="$$job{sex}"' | cut -f1 | tail -n +2 | head -$$self{nR2_samples}`;
-    $self->calc_log2r(out_fh=>$fh,files=>[$$job{depth},@files],chr_expr=>qr/^X$/,norm=>\%norm);
 
     close($fh) or $self->throw("close failed: gzip -c > $dir/log2r.txt.gz");
 
