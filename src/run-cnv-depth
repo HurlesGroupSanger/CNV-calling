@@ -41,7 +41,7 @@ sub new
     $$self{clamms_dir}  = $ENV{CLAMMS_DIR} || 'clamms';
     $$self{clamms_regs} = "$$self{clamms_dir}/data/clamms_special_regions.hg19.bed";
     $$self{mappability} = "$$self{clamms_dir}/ref/mappability.bed";
-    $$self{isize}       = 200;
+    $$self{isize}       = 'auto';
     $$self{padding}     = 250;
     $$self{exclude_intervals} = undef;
     $$self{tool_options} = {};
@@ -85,7 +85,12 @@ sub new
         clamms_dir  => ']. $$self{clamms_dir} .q[',
         clamms_regs => ']. $$self{clamms_regs} .q[',
         mappability => ']. $$self{mappability} .q[',
-        isize       => ]. $$self{isize} .q[,
+        # The minimum sequence span used to calculate each window's GC content.
+        #   - auto: ceil(4/3 * median of sample mean insert sizes from samtools stats
+        #   - INT: a fixed value overrides auto-detection
+        # The resolved value is saved in isize.txt and reused from run-cnv-depth when -d is supplied,
+        # including for sample subsets.
+        isize => 'auto',
 
         # GATK gCNV
         padding => ]. $$self{padding} .q[,
@@ -149,6 +154,7 @@ sub parse_args
         $$self{run}{$name} = 1;
     }
     if ( !scalar keys %{$$self{run}} ) { $self->throw("No pipelines given"); }
+    $self->validate_clamms_isize() if $$self{run}{clamms};
     if ( $$self{sex_mismatch} ne 'error' && $$self{sex_mismatch} ne 'warn' ) { $self->throw("Expected 'error' or 'warn' for sex_mismatch: $$self{sex_mismatch}"); }
 
     # Per-sample steps which require the alignment: [ method, job keys ]. The bedcov profile is
@@ -178,7 +184,7 @@ sub main
     {
         $self->clamms_resources();
         $self->spawn('clamms_intervals',"$$self{clamms_targets}.intervals");
-        $self->spawn('clamms_windows',"$$self{wins}.bedcov");
+        $self->spawn('clamms_window_coords',"$$self{wins}.coords.bed",$$self{clamms_targets});
     }
     if ( $$self{run}{xhmm} )
     {
@@ -212,6 +218,20 @@ sub main
     }
     $self->wait;
     $self->reset_limits(%limits);
+
+    # GC annotation and normalization need the cohort insert size, but only the
+    # fixed calling coordinates were needed while the alignments were available.
+    if ( $$self{run}{clamms} )
+    {
+        $self->resolve_clamms_isize("$$self{outdir}/clamms/isize.txt",[map { $$_{clamms_stats} } @$jobs]);
+        $self->spawn('clamms_windows',"$$self{wins}.bedcov");
+        $self->wait;
+        for my $job (@$jobs)
+        {
+            $self->spawn('clamms_coverage',$$job{clamms_coverage},$job);
+        }
+        $self->wait;
+    }
 
     # Not guarded by a done file, the sex in the -b file can be corrected and the pipeline rerun
     $self->sex_check($jobs,"$$self{outdir}/sex-check.txt");
@@ -348,13 +368,13 @@ sub bedcov_regions
     # Tag baits and CLAMMS windows for the shared bedcov pass
     #   input (headerless BED; annotations ignored):
     #       chr1  100  110  # chr,beg0,end0 (end exclusive); bait
-    #       chr1  100  120  # window, from wins.bedcov
+    #       chr1  100  120  # window, from wins.coords.bed
     #   output (headerless TSV, exactly 4 columns):
     #       chr1  100  110  b  # chr,beg0,end0,kind; b = bait, w = window
     #       chr1  100  120  w
     #   order: baits then windows; no sorting/merging
     my $cmd = qq[awk 'BEGIN {OFS="\\t"} {print \$1,\$2,\$3,"b"}' $$self{outdir}/baits.bed];
-    if ( $$self{run}{clamms} ) { $cmd = qq[($cmd; awk 'BEGIN {OFS="\\t"} {print \$1,\$2,\$3,"w"}' $$self{wins}.bedcov)]; }
+    if ( $$self{run}{clamms} ) { $cmd = qq[($cmd; awk 'BEGIN {OFS="\\t"} {print \$1,\$2,\$3,"w"}' $$self{wins}.coords.bed)]; }
     $self->cmd(qq[$cmd > $outfile.part]);
     rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
 }
@@ -418,7 +438,6 @@ sub sample_depth
     # These are derived from the shared bedcov profile and do not need the alignment
     if ( $$self{run}{exomedepth} && !-s $$job{exomedepth} ) { $self->exomedepth_depth($$job{exomedepth},$job); }
     if ( $$self{run}{convex} && !-s $$job{convex} ) { $self->convex_depth($$job{convex},$job); }
-    if ( $$self{run}{clamms} && !-s $$job{clamms_coverage} ) { $self->clamms_coverage($$job{clamms_coverage},$job); }
     if ( $$self{run}{xhmm} && !-s $$job{xhmm} ) { $self->xhmm_depth($$job{xhmm},$job); }
     if ( !-s $$job{xratio} ) { $self->xratio($$job{xratio},$job); }
 
@@ -557,14 +576,11 @@ sub clamms_metrics
 
     rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
 }
-# The same as the coverage in run-clamms, the raw window depth comes from the shared bedcov pass
+# Normalize after all sample statistics have resolved the shared GC annotation span.
 sub clamms_coverage
 {
     my ($self,$outfile,$job) = @_;
-    $self->cmd(qq[zless $$job{clamms_raw} > $outfile.raw]);
-    $self->cmd($self->normalize_clamms_command("$outfile.raw",$$self{wins},"$outfile.part"));
-    unlink("$outfile.raw");
-    rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
+    $self->normalize_clamms_profile($outfile,$$job{clamms_raw},$$self{wins});
 }
 
 # The same as the depth in run-xhmm. The bait depths from the shared bedcov profile are put in the

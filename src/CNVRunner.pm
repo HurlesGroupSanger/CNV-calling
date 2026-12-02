@@ -3,6 +3,7 @@ use base qw(Runner);
 use strict;
 use warnings;
 use Cwd qw(abs_path);
+use POSIX qw(ceil isfinite);
 
 # Shared commands for both run-cnv-depth and the individual callers. Keep read
 # filtering and profile formats here so cached and directly computed depths agree.
@@ -194,9 +195,107 @@ sub clamms_chr_naming
     return $dst;
 }
 
+sub validate_clamms_isize
+{
+    my ($self) = @_;
+    my $value = $$self{isize};
+    if ( !defined($value) || ref($value) || ($value ne 'auto' && $value!~/^[1-9]\d*$/) )
+    {
+        $self->throw("CLAMMS isize must be 'auto' or a positive integer");
+    }
+}
+
+sub read_clamms_isize
+{
+    my ($self,$file) = @_;
+    open(my $fh,'<',$file) or $self->throw("Cannot read CLAMMS insert size: $file: $!");
+    my @values = grep { !/^\s*(?:#|$)/ } <$fh>;
+    close($fh) or $self->throw("close failed: $file: $!");
+    chomp(@values);
+    $self->throw("Invalid saved CLAMMS insert size: $file") unless @values==1 && $values[0]=~/^[1-9]\d*$/;
+    return 0+$values[0];
+}
+
+# Resolve one shared GC annotation span per compatible library cohort. The 4/3
+# margin is a heuristic following the upstream example of 200 bp for a 150 bp mean.
+# A caller using depth_dir must retain the collector's choice, even for a subset.
+sub resolve_clamms_isize
+{
+    my ($self,$file,$stats,$source) = @_;
+    $self->validate_clamms_isize();
+    my $value = $$self{isize};
+    my $method = 'configured';
+    if ( defined($source) && -e $source )
+    {
+        my $saved = $self->read_clamms_isize($source);
+        $self->throw("CLAMMS isize $value differs from pre-computed profiles ($saved): $source") if $value ne 'auto' && $value!=$saved;
+        ($value,$method) = ($saved,"depth profiles: $source");
+    }
+    elsif ( $value eq 'auto' )
+    {
+        $self->throw("No saved CLAMMS insert size in $source; specify the numeric isize used for these legacy profiles, or regenerate them") if defined($source);
+        my @means;
+        for my $path (@$stats)
+        {
+            open(my $fh,'<',$path) or $self->throw("Cannot read insert-size statistics: $path: $!");
+            my $mean;
+            while (my $line=<$fh>)
+            {
+                if ( $line=~/^SN\tinsert size average:\s+(\S+)/ ) { $mean = $1; last; }
+            }
+            close($fh) or $self->throw("close failed: $path: $!");
+            $self->throw("No usable paired-end insert size in $path; specify a numeric isize")
+                unless defined($mean) && $mean=~/^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/ && isfinite(0+$mean) && $mean>0;
+            push @means,0+$mean;
+        }
+        $self->throw('Cannot estimate CLAMMS insert size without samples; specify a numeric isize') unless @means;
+        @means = sort {$a<=>$b} @means;
+        my $median = @means%2 ? $means[int(@means/2)] : ($means[@means/2-1]+$means[@means/2])/2;
+        $value = ceil($median*4/3);
+        $method = 'auto: ceil(4/3 * median(sample mean insert size))';
+    }
+    if ( -e $file )
+    {
+        my $saved = $self->read_clamms_isize($file);
+        $self->throw("CLAMMS insert size changed ($saved to $value); use a new output directory: $file") if $saved!=$value;
+    }
+    else
+    {
+        # Existing annotations/profiles may have used the old default of 200.
+        $self->throw("Existing CLAMMS windows have no saved insert size; specify their numeric isize or use a new output directory")
+            if $$self{isize} eq 'auto' && -e "$$self{wins}.bedcov";
+        open(my $fh,'>',"$file.part") or $self->throw("$file.part: $!");
+        print $fh "# $method\n$value\n";
+        close($fh) or $self->throw("close failed: $file.part: $!");
+        rename("$file.part",$file) or $self->throw("rename $file.part $file: $!");
+    }
+    $$self{isize} = 0+$value;
+    return $$self{isize};
+}
+
+# Calling coordinates do not depend on the span used later for GC annotation.
+sub clamms_window_coords
+{
+    my ($self,$outfile,$baits) = @_;
+    $self->cmd(qq[awk -f $$self{clamms_dir}/split_targets_into_windows.awk $baits | cut -f1-3 > $outfile.part]);
+    $self->throw("No CLAMMS calling windows: $outfile.part") unless -s "$outfile.part";
+    rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
+}
+
+sub normalize_clamms_profile
+{
+    my ($self,$outfile,$raw,$windows) = @_;
+    $self->cmd(qq[gzip -cd $raw > $outfile.raw]);
+    $self->cmd($self->normalize_clamms_command("$outfile.raw",$windows,"$outfile.part"));
+    unlink("$outfile.raw");
+    rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
+}
+
 sub annotate_clamms_windows
 {
     my ($self,$outfile,$baits,$mappability,$regions,$windows) = @_;
+    $self->throw('Resolve the CLAMMS insert size before annotating windows')
+        unless defined($$self{isize}) && $$self{isize}=~/^[1-9]\d*$/;
     $self->cmd(qq[/bin/bash -o pipefail $$self{clamms_dir}/annotate_windows.sh $baits $$self{fa_ref} $mappability $$self{isize} $regions > $outfile.part]);
     if ( !-s "$outfile.part" ) { $self->throw("Window annotation produced no windows: $outfile.part"); }
     # Preserve reference naming for bedcov; CLAMMS uses unprefixed names.

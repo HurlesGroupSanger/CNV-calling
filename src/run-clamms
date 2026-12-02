@@ -33,13 +33,13 @@ sub new
     $$self{picard}      = 'gatk --java-options "-Xmx500m"';
     $$self{rscript}     = 'Rscript';
     $$self{iget}        = undef;
-    $$self{isize}       = 200;
+    $$self{isize}       = 'auto';
     $$self{nref_smpl}   = 100;
     $$self{clamms_dir}  = $ENV{CLAMMS_DIR} || 'clamms';
-    $$self{clamms_regs} = "$$self{clamms_dir}/data/clamms_special_regions.hg19.bed";
-    $$self{fa_ref}      = 'hs37d5.fa';
+    $$self{clamms_regs} = undef;
+    $$self{fa_ref}      = undef;
     $$self{baits}       = undef;
-    $$self{mappability} = "$$self{clamms_dir}/ref/mappability.bed";
+    $$self{mappability} = undef;
     $$self{depth_dir}   = undef;
     $$self{_sampleconf} = q[
 
@@ -55,15 +55,16 @@ sub new
         # into $TMPDIR on the compute node, or into the output directory if $TMPDIR is not set
         iget => undef,
 
-        # CLAMMS directory
-        clamms_dir  => ']. $$self{clamms_dir} .q[',
-        clamms_regs => ']. $$self{clamms_regs} .q[',
-
         # File with the list of bam/cram,sample,sex(M/F), tab-separated
         bam_sample_sex => undef,
 
-        # Reference sequence
-        fa_ref => ']. $$self{fa_ref} .q[',
+        # Reference sequence. Make sure the resource files below (clamms_regs, mappability, baits)
+        # match the reference build
+        fa_ref => undef,
+
+        # CLAMMS directory
+        clamms_dir  => ']. $$self{clamms_dir} .q[',
+        clamms_regs => undef,       # check $clamms_dir/data/clamms_special_regions.*.bed
 
         # Mappability, obtained as described here https://github.com/rgcgithub/clamms
         # This is what worked for me:
@@ -83,8 +84,12 @@ sub new
         # to the current one.
         nref_smpl => ]. $$self{nref_smpl} .q[,
 
-        # Make insert size slightly bigger, for example, use 200 if the mean is ~150bp
-        isize  => ]. $$self{isize} .q[,
+        # The minimum sequence span used to calculate each window's GC content.
+        #   - auto: ceil(4/3 * median of sample mean insert sizes from samtools stats
+        #   - INT: a fixed value overrides auto-detection
+        # The resolved value is saved in isize.txt and reused from run-cnv-depth when -d is supplied,
+        # including for sample subsets.
+        isize => 'auto',
 
         # Output directory of run-cnv-depth with pre-computed depth profiles, can be also
         # given via the -d command line option. Missing profiles are computed by this pipeline.
@@ -119,6 +124,7 @@ sub parse_args
     if ( !exists($$self{outdir}) ) { $self->throw("Expected the -o option."); }
     if ( !exists($$self{bam_sample_sex}) ) { $self->throw("Expected the -b option."); }
     if ( !exists($$self{baits}) ) { $self->throw("Expected the -r option."); }
+    $self->validate_clamms_isize();
 
     if ( !($$self{baits}=~m{([^/]+$)}) ) { $self->throw("Could not parse the file name: $$self{baits}"); }
     $$self{wins} = "$$self{outdir}/$1.wins";
@@ -137,18 +143,23 @@ sub main
 
     my $jobs = $self->read_jobs();
 
-    # Run picard BedToIntervalList and annotate_windows.sh
+    # Prepare fixed calling coordinates before the sample statistics are available.
     $self->spawn('make_intervals',"$$self{baits}.intervals",$$self{baits});
-    $self->spawn('make_windows',"$$self{wins}.bedcov",$$self{baits});
+    $self->spawn('clamms_window_coords',"$$self{wins}.coords.bed",$$self{baits});
     $self->wait;
 
-    if ( $self->init_depth_dir('clamms',"$$self{wins}.bedcov",'baits.wins.bedcov') )
+    if ( defined($$self{depth_dir}) )
     {
+        $self->resolve_clamms_isize("$$self{outdir}/isize.txt",[],"$$self{depth_dir}/clamms/isize.txt");
+        $self->spawn('make_windows',"$$self{wins}.bedcov",$$self{baits});
+        $self->wait;
+        $self->init_depth_dir('clamms',"$$self{wins}.bedcov",'baits.wins.bedcov');
         for my $job (@$jobs)
         {
             $self->link_depth($$job{metrics},"metrics/$$job{bname}.hs_metrics",$job);
             $self->link_depth($$job{stats},"stats/$$job{bname}.stats",$job);
             $self->link_depth($$job{bedcov},"coverage/$$job{bname}.bed",$job);
+            $self->link_depth("$$job{bedcov}.raw.gz","coverage/$$job{bname}.bed.raw.gz",$job);
         }
     }
 
@@ -160,6 +171,18 @@ sub main
     }
     $self->wait;
     $self->set_limits(memory=>undef);
+
+    if ( !defined($$self{depth_dir}) )
+    {
+        $self->resolve_clamms_isize("$$self{outdir}/isize.txt",[map { $$_{stats} } @$jobs]);
+        $self->spawn('make_windows',"$$self{wins}.bedcov",$$self{baits});
+        $self->wait;
+    }
+    for my $job (@$jobs)
+    {
+        $self->spawn('normalize_clamms_profile',"$$job{bedcov}","$$job{bedcov}.raw.gz",$$self{wins});
+    }
+    $self->wait;
 
     # Select reference panels using the k-d tree
     $self->spawn('select_ref_panels',"$$self{outdir}/ref-panels",$jobs);
@@ -269,13 +292,11 @@ sub coverage
     # Calculate CLAMMS mean window depths (preserve window order)
     #   input (bedcov without -c):
     #       chr1  100  110  ...  250  # chr,beg0,end0,[annotations],depth_sum ($NF)
-    #   output (.raw, headerless TSV):
+    #   output (.raw.gz, headerless TSV):
     #       1     100  110  25        # chr,beg0,end0,avgDepth (%.6g)
     #   avgDepth: depth_sum/(end0-beg0); strip lowercase chr
     #   assumes: one alignment; beg0/end0 = 0-based, end exclusive; end0 > beg0
-    $self->cmd($self->bedcov_command("$$self{wins}.bedcov",$bam).qq[ | awk '{sub(/^chr/,"",\$1); printf "%s\\t%d\\t%d\\t%.6g\\n",\$1,\$2,\$3,\$NF/(\$3-\$2);}' > $outfile.raw]);
-    $self->cmd($self->normalize_clamms_command("$outfile.raw",$$self{wins},"$outfile.part"));
-    $self->cmd(qq[gzip $outfile.raw]);
+    $self->cmd($self->bedcov_command("$$self{wins}.coords.bed",$bam).qq[ | awk '{sub(/^chr/,"",\$1); printf "%s\\t%d\\t%d\\t%.6g\\n",\$1,\$2,\$3,\$NF/(\$3-\$2);}' | gzip -c > $outfile.part]);
     if ( $staged ) { $self->clean_alignment($bam,$$job{aln}); }
     rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
 }
@@ -283,12 +304,12 @@ sub sample_metrics
 {
     my ($self,$outfile,$job) = @_;
     my $metrics = !-s $$job{metrics} || !-s $$job{stats};
-    my $coverage = !-s $$job{bedcov};
+    my $coverage = !-s $$job{bedcov} && !-s "$$job{bedcov}.raw.gz";
     if ( $metrics or $coverage )
     {
         my $bam = $self->stage_alignment($$job{metrics},$$job{aln});
         if ( $metrics ) { $self->hs_metrics($$job{metrics},$job,$bam); }
-        if ( $coverage ) { $self->coverage($$job{bedcov},$job,$bam); }
+        if ( $coverage ) { $self->coverage("$$job{bedcov}.raw.gz",$job,$bam); }
         $self->clean_alignment($bam,$$job{aln});
     }
     $self->cmd(qq[touch $outfile]);
