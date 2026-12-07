@@ -588,6 +588,16 @@ sub sex_check
     close($out) or $self->throw("close failed: $outfile.part");
     rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
 
+    my $bname = $outfile;
+    $bname =~ s/\.txt//;
+    $self->cmd(qq[
+        cat $outfile | grep -v ^# | awk '{OFS="\\t"}{c="#D65F8D";if(\$3=="M")c="#4C78A8";print \$6,\$7,c}' |
+        mplot xy -F -c -o $bname.png +type xyc \\
+            +xl 'X/autosome depth' +yl 'Y/autosome depth' \\
+            +dpi 150 +wh 4,3 +adj bottom=0.18,left=0.18,right=0.95,top=0.95 \\
+            +pa 'alpha=0.5'
+    ],exit_on_error=>0);
+
     if ( @warn )
     {
         $self->warn("Uncertain or unusual chrX/chrY depth ratios under the uncalibrated sex/karyotype heuristic in ".scalar @warn." sample(s); review $outfile:\n\t".join("\n\t",@warn)."\n");
