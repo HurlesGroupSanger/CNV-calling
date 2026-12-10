@@ -94,6 +94,7 @@ sub parse_args
     my ($self) = @_;
     while (defined(my $arg=shift(@ARGV)))
     {
+        if ( $arg eq '-f' or $arg eq '--force' ) { $$self{force}=1; next; }
         if ( $arg eq '-b' or $arg eq '--bam-sample-sex' ) { $$self{bam_sample_sex}=shift(@ARGV); next; }
         if ( $arg eq '-d' or $arg eq '--depth-dir' ) { $$self{depth_dir}=shift(@ARGV); next; }
         if ( $arg eq '-r' or $arg eq '--bait-regions' ) { $$self{baits}=shift(@ARGV); next; }
@@ -278,7 +279,12 @@ sub read_jobs
 
         for my $batch (@batches)
         {
-            if ( @$batch < 6 )  { $self->throw("Some of the batches have too few samples: ".(scalar @$batch)." .. $$self{outdir}/jobs.txt.part\n"); }
+            if ( @$batch < 6 )
+            {
+                my $msg = "Some of the batches have too few samples: ".(scalar @$batch)." .. $$self{outdir}/jobs.txt.part\n";
+                if ( !$$self{force} ) { $self->throw($msg); }
+                else { $self->warn($msg); }
+            }
         }
         rename("$$self{outdir}/jobs.txt.part","$$self{outdir}/jobs.txt") or $self->throw("rename $$self{outdir}/jobs.txt.part $$self{outdir}/jobs.txt: $!");
     }
