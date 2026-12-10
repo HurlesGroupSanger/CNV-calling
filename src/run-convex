@@ -26,6 +26,9 @@ use lib $FindBin::RealBin;
 use base qw(CNVRunner);
 use strict;
 use warnings;
+use Cwd qw(abs_path);
+use File::Copy qw(copy);
+use File::Temp qw(tempdir);
 use POSIX ();
 use Scalar::Util qw(looks_like_number);
 
@@ -78,13 +81,20 @@ sub new
         # Bait regions
         baits    => ']. $$self{baits} .q[',
 
-        # Bait regions annotated with dG and Tm values or UNAFold melt.pl script to compute them
+        # Existing TSV with columns rowcount, chr, start, end, GC, dG, Tm in bait/depth order.
+        # Leave features unset to create features.txt in the output directory.
         features  => undef,
+
+        # To generate features, set the probe length in bp and choose either a working melt.pl
+        # or a container runtime (e.g. 'apptainer') for the UNAFold image shipped with CoNVex.
         unafold   => undef,
+        unafold_runtime => undef,
         probe_len => undef,
 
-        # Centromeres, e.g. download https://hgdownload.soe.ucsc.edu/goldenPath/hg38/database/gap.txt.gz
-        # See also https://genome.ucsc.edu/cgi-bin/hgTables?db=hg38&hgta_group=map&hgta_track=gap&hgta_table=gap&hgta_doSchema=describe+table+schema
+        # Assembly-matched centromeres, plain or gzip, with 0-based half-open coordinates.
+        # Accepts chr/beg/end, the hg19 UCSC gap table, or the hg38 UCSC centromeres table.
+        # hg19: https://hgdownload.soe.ucsc.edu/goldenPath/hg19/database/gap.txt.gz
+        # hg38: https://hgdownload.soe.ucsc.edu/goldenPath/hg38/database/centromeres.txt.gz
         centromeres => ']. $$self{centromeres} .q[',
 
         # Use up to this many top correlated other samples to determine median expected depth.
@@ -177,9 +187,9 @@ sub main
     $self->spawn('make_baits',$$self{regions_bed});
     $self->wait;
 
-    $self->validate_convex_reference_cohort($jobs);
+    $self->validate_convex_reference_cohort($jobs,$self->read_centromeres());
 
-    # Calls UNAFold if 'features' key is not defined
+    # Validate an existing table or generate it before starting depth jobs.
     $self->generate_features("$$self{outdir}/features.txt");
 
     if ( $self->init_depth_dir('convex',$$self{regions},'regions.txt') )
@@ -351,103 +361,230 @@ sub generate_features
 {
     my ($self,$outfile) = @_;
 
-    if ( !defined($$self{features}) ) { $$self{features} = $outfile; }
-    if ( $self->is_finished($$self{features}) ) { return; }
+    if ( defined($$self{features}) || -e $outfile )
+    {
+        $$self{features} //= $outfile;
+        $self->validate_features($$self{features});
+        return;
+    }
+    $self->throw("Set probe_len to the capture kit's probe length in bp to generate features\n")
+        unless defined($$self{probe_len}) && $$self{probe_len} =~ /^[1-9]\d*$/ && $$self{probe_len} <= 2147483647;
+    my $melt = $$self{unafold};
+    $self->throw("Set unafold to a working melt.pl or set unafold_runtime to Apptainer or Singularity\n")
+        unless defined($melt) || defined($$self{unafold_runtime});
+    if ( defined($melt) )
+    {
+        $self->throw("Cannot read UNAFold script: $melt\n") unless -f $melt && -r $melt;
+        $melt = abs_path($melt);
+    }
 
-    my $dir = "$$self{outdir}/features.dG-Tm";
+    my $dir = "$$self{outdir}/features-work";
     $self->cmd("mkdir -p $dir");
+    $dir = abs_path($dir);
+    $$self{features} = $outfile;
 
-    my $nseq = (grep {chomp} `zless $$self{baits} | wc -l`)[0];
-    # Format bait regions for faidx (preserve row order)
-    #   input (headerless BED; extra fields ignored):
-    #       chr1  100  110  # chr,beg0,end0 (end exclusive)
-    #   output (regions.txt):
-    #       chr1:100-110    # faidx interprets as chr:beg1-end1 (end inclusive)
-    #   coordinates: copied verbatim; no beg0 -> beg1 conversion
-    my $cmd =
-        qq[zless $$self{baits} | awk '{printf "%s:%s-%s\\n",\$1,\$2,\$3}' > $dir/regions.txt && ] .
-        qq[samtools faidx -r $dir/regions.txt $$self{fa_ref} > $dir/in.fa && ] .
-        qq[$$self{java} -Xms1000m -Xmx1000m FastaRevComp -fasta_file $dir/in.fa -max_seq $nseq -split_into 100 && ] .
-        qq[touch $dir/in.fa.done];
-    $self->spawn('run_cmd',"$dir/in.fa.done",$cmd);
+    $self->spawn('prepare_feature_sequences',"$dir/input.done",$dir,$melt);
     $self->wait;
 
-    # Currently stuck at the unafold download step, see ~/wtxt/logs/sandbox/sw/ChangeLog #1727856318
-    # UNAFold's melt.pl calls hybrid-min, assuming it's in the same directory
-    #
-    # Update: solved, we how now the unafold.sif singularity container
-    #   if ( $$self{unafold}=~m{[^/]+$} ) { $ENV{PATH} = "$`:$ENV{PATH}"; }
-    #
-    # Update: this is now solved, must make available via `module load HGI/common/unafold`
-
+    my %limits = $self->get_limits;
     $self->set_limits(memory=>6_000);
+    $melt //= "$dir/melt.pl";
     my @chunks = glob("$dir/in_rna*.fa");
-    for my $chunk (@chunks)
+    $self->throw("No sequence chunks generated in $dir\n") unless @chunks;
+    for my $idx (1..@chunks)
     {
-        if ( !($chunk=~/in_rna(\d+)\.fa$/) ) { $self->throw("Could not parse the file name: $chunk"); }
-        my $idx = $1;
-        my $fwdchunk = "in_rna$idx.fa";
-        my $revchunk = "in_revcomp$idx.fa";
-        $cmd =
-            qq[cd $dir] .
-            qq[ && perl $$self{unafold} --NA=RNA --temperature=65 --Ct=0.00001 $fwdchunk $revchunk > out.$idx.txt.part] .
-            qq[ && mv out.$idx.txt.part out.$idx.txt];
+        $self->throw("Missing UNAFold input for chunk $idx in $dir\n")
+            unless -s "$dir/in_rna$idx.fa" && -s "$dir/in_revcomp$idx.fa";
+        my $cmd = $self->unafold_command($dir,$melt,"in_rna$idx.fa","in_revcomp$idx.fa","out.$idx.txt.part") .
+            " && mv out.$idx.txt.part out.$idx.txt";
         $self->spawn('run_cmd',"$dir/out.$idx.txt",$cmd);
     }
     $self->wait;
-    $self->set_limits(memory=>undef);
+    $self->reset_limits(%limits);
 
-    print STDERR "CLASSPATH=".$ENV{CLASSPATH}."\n";
     my $n = scalar @chunks;
-    $cmd =
-        qq[java Hybridization -unafold_file_prefix $$self{outdir}/features.dG-Tm/out. ] .
-        qq[ -regions_file $$self{regions} -input_fasta_file $$self{outdir}/features.dG-Tm/in.fa -file_count $n -probe_length $$self{probe_len}] .
-        qq[ && touch $$self{outdir}/regions_dGTm.done];
-    $self->spawn('run_cmd',"$$self{outdir}/regions_dGTm.done",$cmd);
+    my $cmd = qq[$$self{java} Hybridization -unafold_file_prefix $dir/out.] .
+        qq[ -regions_file $dir/regions.txt -input_fasta_file $dir/in.fa -file_count $n -probe_length $$self{probe_len}] .
+        qq[ && touch $dir/hybridization.done];
+    $self->spawn('run_cmd',"$dir/hybridization.done",$cmd);
     $self->wait;
 
-    $self->spawn('generate_features_add_gc',$$self{features},"$$self{outdir}/regions_dGTm.txt");
+    $self->spawn('generate_features_add_gc',$outfile,$dir);
     $self->wait;
 }
+
+# The GAM uses row numbers in the depth profile, which also retains chrY.
+sub feature_targets
+{
+    my ($self) = @_;
+    my $file = $$self{regions};
+    my $fh = $self->open_text($file);
+    my @targets;
+    my $depth_row = 0;
+    while (my $line=<$fh>)
+    {
+        my ($chr,$beg,$end) = split(/\s+/,$line);
+        next unless defined($chr) && $chr =~ /^[0-9XY]+$/;
+        ++$depth_row;
+        next unless $chr =~ /^(?:[0-9]+|X)$/;
+        $self->throw("Invalid bait interval in $file: $line")
+            unless defined($end) && $beg =~ /^\d+$/ && $end =~ /^\d+$/ && $beg < $end;
+        push @targets,[$depth_row,$chr,0+$beg,0+$end];
+    }
+    close($fh) or $self->throw("Could not read all of $file\n");
+    $self->throw("No CoNVex targets in $file\n") unless @targets;
+    return \@targets;
+}
+
+sub validate_features
+{
+    my ($self,$file) = @_;
+    my $targets = $self->feature_targets();
+    my $fh = $self->open_text($file);
+    my $header = <$fh> // '';
+    $header =~ s/\r?\n$//;
+    $self->throw("Expected seven tab-separated columns in $file: rowcount chr start end GC dG Tm\n")
+        unless lc($header) eq join("\t",qw(rowcount chr start end gc dg tm));
+    for my $target (@$targets)
+    {
+        my $line = <$fh> // '';
+        $line =~ s/\r?\n$//;
+        my ($row,$chr,$beg,$end,@features) = split(/\t/,$line,-1);
+        $chr =~ s/^chr// if defined($chr);
+        my ($expected_row,$expected_chr,$expected_beg,$expected_end) = @$target;
+        $self->throw("Expected depth row $expected_row for $expected_chr:$expected_beg-$expected_end in $file\n")
+            unless @features == 3 && $row =~ /^\d+$/ && $row == $expected_row && $chr eq $expected_chr &&
+                $beg =~ /^\d+$/ && $beg == $expected_beg && $end =~ /^\d+$/ && $end == $expected_end;
+        $self->throw("Invalid GC, dG or Tm for depth row $row in $file\n")
+            if grep { !looks_like_number($_) || !POSIX::isfinite(0+$_) } @features;
+    }
+    $self->throw("Extra feature rows in $file\n") if defined(<$fh>);
+    close($fh) or $self->throw("Could not read all of $file\n");
+}
+
+# Use the same command for the smoke test and the chunk jobs.
+sub unafold_command
+{
+    my ($self,$dir,$melt,$rna,$revcomp,$output) = @_;
+    my @words = map { "'" . ($_ =~ s/'/'"'"'/gr) . "'" } ($dir,$melt,$rna,$revcomp,$output);
+    return "cd $words[0] && perl $words[1] --NA=RNA --temperature=65 --Ct=0.00001 $words[2] $words[3] > $words[4]";
+}
+
+sub check_unafold
+{
+    my ($self,$dir,$melt) = @_;
+    if ( !defined($melt) )
+    {
+        my $runtime = $$self{unafold_runtime};
+        $runtime = abs_path($runtime) if $runtime =~ m{/};
+        $self->throw("Cannot find unafold_runtime\n") unless defined($runtime) && length($runtime);
+        my $utils = abs_path("$$self{convex}/utils");
+        $self->throw("Cannot find the UNAFold image and melt.pl in $$self{convex}/utils\n")
+            unless defined($utils) && -r "$utils/unafold.sif" && -r "$utils/melt.pl";
+        $melt = "$dir/melt.pl";
+        copy("$utils/melt.pl",$melt) or $self->throw("Cannot copy melt.pl to $melt: $!\n");
+        my $wrapper = "$dir/hybrid-min";
+        my ($exe,$image) = map { "'" . ($_ =~ s/'/'"'"'/gr) . "'" } ($runtime,"$utils/unafold.sif");
+        open(my $fh,'>',$wrapper) or $self->throw("$wrapper: $!");
+        print $fh "#!/bin/sh\nexec $exe run --bind \"\$PWD\" $image \"\$@\"\n";
+        close($fh) or $self->throw("Could not write $wrapper: $!");
+        chmod(0755,$wrapper) or $self->throw("chmod $wrapper: $!");
+    }
+
+    my $test = tempdir('unafold-check.XXXXXX',DIR=>$dir,CLEANUP=>1);
+    my @bases = ('ACGU' x 6,'ACGT' x 6);
+    for my $i (0,1)
+    {
+        open(my $fh,'>',"$test/$i.fa") or $self->throw("$test/$i.fa: $!");
+        print $fh ">1:0-24",($i ? '' : '-rna'),"\n$bases[$i]\n";
+        close($fh) or $self->throw("Could not write $test/$i.fa: $!");
+    }
+    $self->cmd($self->unafold_command($test,$melt,'0.fa','1.fa','melt.out'));
+    open(my $fh,'<',"$test/melt.out") or $self->throw("$test/melt.out: $!");
+    my ($has_name,$has_values);
+    while (my $line=<$fh>)
+    {
+        $has_name = 1 if $line =~ /^Calculating for 1:0-24-rna and 1:0-24\b/;
+        chomp($line);
+        my @values = split(/\t/,$line);
+        $has_values = 1 if @values == 4 && !grep { !looks_like_number($_) || !POSIX::isfinite(0+$_) } @values;
+    }
+    close($fh) or $self->throw("Could not read all of $test/melt.out\n");
+    $self->throw("The configured UNAFold did not produce the output CoNVex expects\n") unless $has_name && $has_values;
+}
+
+sub prepare_feature_sequences
+{
+    my ($self,$done,$dir,$melt) = @_;
+    my $targets = $self->feature_targets();
+    my $prefix = $self->ref_chr_prefix();
+    open(my $list,'>',"$dir/faidx.txt") or $self->throw("$dir/faidx.txt: $!");
+    for my $target (@$targets)
+    {
+        my (undef,$chr,$beg,$end) = @$target;
+        $self->throw("Bait $chr:$beg-$end is shorter than probe_len; CoNVex cannot normalize its dG\n")
+            if $end-$beg < $$self{probe_len};
+        print $list "$prefix$chr:",$beg+1,"-$end\n";
+    }
+    close($list) or $self->throw("Could not write $dir/faidx.txt: $!");
+    $self->check_unafold($dir,$melt);
+    $self->cmd(qq[$$self{samtools} faidx -r $dir/faidx.txt $$self{fa_ref} > $dir/extracted.fa]);
+
+    # Keep BED coordinates in the FASTA identifier for Hybridization's lookup and dG normalization.
+    open(my $raw,'<',"$dir/extracted.fa") or $self->throw("$dir/extracted.fa: $!");
+    open(my $fasta,'>',"$dir/in.fa") or $self->throw("$dir/in.fa: $!");
+    open(my $regions,'>',"$dir/regions.txt") or $self->throw("$dir/regions.txt: $!");
+    open(my $gc_file,'>',"$dir/gc.txt") or $self->throw("$dir/gc.txt: $!");
+    {
+        local $/ = "\n>";
+        for my $target (@$targets)
+        {
+            my ($row,$chr,$beg,$end) = @$target;
+            my $region = "$prefix$chr:" . ($beg+1) . "-$end";
+            my $record = <$raw> // '';
+            chomp($record);
+            my ($header,$seq) = split(/\n/,$record,2);
+            $seq //= '';
+            my $length = $seq =~ tr/\n\r//c;
+            $self->throw("Expected $region with ",$end-$beg," bases from samtools faidx\n")
+                unless defined($header) && $header =~ /^>?\Q$region\E$/ && $length == $end-$beg;
+            $seq =~ s/\n$//;
+            print $fasta ">$chr:$beg-$end\n$seq\n";
+            print $regions join("\t",$chr,$beg,$end)."\n";
+            my $gc = $seq =~ tr/GCgc//;
+            my $at = $seq =~ tr/ATat//;
+            print $gc_file join("\t",@$target,($gc+$at ? sprintf("%.2f",$gc/($gc+$at)) : 0))."\n";
+        }
+        $self->throw("Unexpected extra FASTA records in $dir/extracted.fa\n") if defined(<$raw>);
+    }
+    close($_) or $self->throw("Could not close feature sequence files in $dir: $!") for ($raw,$fasta,$regions,$gc_file);
+    unlink("$dir/extracted.fa") or $self->throw("unlink $dir/extracted.fa: $!");
+
+    my $nseq = scalar @$targets;
+    $self->cmd(qq[$$self{java} -Xms1000m -Xmx1000m FastaRevComp -fasta_file $dir/in.fa -max_seq $nseq -split_into 100 && touch $done]);
+}
+
 sub generate_features_add_gc
 {
-    my ($self,$outfile,$infile) = @_;
-
-    # Add row and GC column plus column names
-    #   rowcount    chr start   end GC  dG  Tm
-    #   4   1   18699   19270   0.59    -152.55 109.85
-
-    # convention used by the fasta reference: chr1 vs 1
-    my $chr_prefix = $self->ref_chr_prefix();
-
-    open(my $in,'<',$infile) or $self->throw("$infile: $!");
+    my ($self,$outfile,$dir) = @_;
+    open(my $in,'<',"$dir/regions_dGTm.txt") or $self->throw("$dir/regions_dGTm.txt: $!");
+    open(my $gc_file,'<',"$dir/gc.txt") or $self->throw("$dir/gc.txt: $!");
     open(my $out,'>',"$outfile.part") or $self->throw("$outfile.part: $!");
     print $out join("\t",qw(rowcount chr start end GC dG Tm))."\n";
-    my $nline = 0;
-    while (my $line=<$in>)
+    while (my $line=<$gc_file>)
     {
         chomp($line);
-        # 1	68937	70108	-139.3	107.7
-        my ($chr,$beg,$end,$dg,$tm) = split(/\t/,$line);
-        if ( !($chr=~/[0-9X]/) ) { next }
-
-        my @out = $self->cmd(qq[$$self{samtools} faidx $$self{fa_ref} $chr_prefix$chr:$beg-$end],verbose=>0);
-        my ($ngc,$nat) = (0,0);
-        for (my $i=1; $i<@out; $i++)
-        {
-            my $n = length($out[$i]);
-            for (my $j=0; $j<$n; $j++)
-            {
-                my $x = substr($out[$i],$j,1);
-                if ( $x eq 'G' or $x eq 'C' or $x eq 'g' or $x eq 'c' ) { $ngc++; }
-                elsif ( $x eq 'A' or $x eq 'T' or $x eq 'a' or $x eq 't' ) { $nat++; }
-            }
-        }
-        my $gc = ($ngc+$nat) ? sprintf("%.2f",$ngc*1.0/($ngc+$nat)) : 0;
-        print $out join("\t",++$nline,$chr,$beg,$end,$gc,$dg,$tm)."\n";
+        my (undef,$chr,$beg,$end) = split(/\t/,$line);
+        my $hybridization = <$in> // '';
+        chomp($hybridization);
+        my ($hyb_chr,$hyb_beg,$hyb_end,@values) = split(/\t/,$hybridization,-1);
+        $self->throw("Expected dG and Tm for $chr:$beg-$end in $dir/regions_dGTm.txt\n")
+            unless @values == 2 && join("\t",$chr,$beg,$end) eq join("\t",$hyb_chr,$hyb_beg,$hyb_end);
+        print $out join("\t",$line,@values)."\n";
     }
-    close($in) or $self->throw("close failed: $infile");
-    close($out) or $self->throw("close failed: $outfile");
+    $self->throw("Extra dG and Tm rows in $dir/regions_dGTm.txt\n") if defined(<$in>);
+    close($_) or $self->throw("Could not close feature tables in $dir: $!") for ($in,$gc_file,$out);
+    $self->validate_features("$outfile.part");
     rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
 }
 
@@ -477,7 +614,8 @@ sub correlations
     my $dir = "$$self{outdir}/correlations";
     my $idx = join(',',map { $_+1 } @$isel);
     my $cmd = qq[
-        depth_files = read.table("$$self{depth_files}", header=FALSE, check.names=FALSE)
+        # Preserve F as a sex label when every sample is female.
+        depth_files = read.table("$$self{depth_files}", header=FALSE, colClasses="character", check.names=FALSE)
         chrs = scan(pipe(paste("gunzip -c ",depth_files[1,1]," | cut -f1",sep="")), what=character(), quiet=TRUE)
         auto = grepl("^[0-9]+\$",chrs)
         read_depth = function(i)
@@ -513,18 +651,20 @@ sub correlations
 
 sub validate_convex_reference_cohort
 {
-    my ($self,$jobs) = @_;
+    my ($self,$jobs,$centromeres) = @_;
     $self->throw('CoNVex requires at least two samples for reference selection') if @$jobs < 2;
     open(my $fh,'<',$$self{regions}) or $self->throw("$$self{regions}: $!");
-    my $has_chrX = 0;
+    my %chromosomes;
     while (my $line=<$fh>)
     {
         my ($chr) = split(/\s+/,$line);
-        $has_chrX = 1 if defined($chr) && $chr =~ /^(?:chr)?X$/;
+        $chromosomes{$chr} = 1 if defined($chr) && $chr =~ /^(?:[0-9]+|X)$/;
     }
     close($fh) or $self->throw("close failed: $$self{regions}: $!");
-    $$self{convex_has_chrX} = $has_chrX;
-    return unless $has_chrX;
+    my @missing = grep { !exists($$centromeres{$_}) } sort keys %chromosomes;
+    $self->throw("Missing centromeres in $$self{centromeres} for chromosome(s): @missing\n") if @missing;
+    $$self{convex_has_chrX} = exists($chromosomes{X});
+    return unless $$self{convex_has_chrX};
 
     my %sex_counts;
     for my $job (@$jobs)
@@ -723,12 +863,23 @@ sub call_cnvs
     #   - EWS - error weighted score (calculated from corrected log2 ratio and regional MADs; ../localgit/src/CoNVex/man/EWScore.Rd)
     #
     my $cmd = qq[
+        # The ratio file groups chrX after the autosomes. Align it to feature/depth order.
+        ratios = read.delim("$dir/log2r.txt.gz", header=FALSE)
+        features = read.delim("$$self{features}", header=TRUE)
+        feature_keys = paste(sub("^chr", "", features[,2]), features[,3], features[,4], sep=":")
+        ratio_keys = paste(ratios[,1], ratios[,2], ratios[,3], sep=":")
+        feature_order = order(feature_keys)
+        ratio_order = order(ratio_keys)
+        if (!identical(feature_keys[feature_order], ratio_keys[ratio_order])) stop("CoNVex features and depth ratios have different targets")
+        idx = ratio_order[order(feature_order)]
+        write.table(ratios[idx,4], "$dir/log2r.txt", row.names=FALSE, col.names=FALSE, quote=FALSE)
+
         # last parameters: doNorm, gc_only, autosomes_only; CoNVex/man/GAMCorrection.Rd. The model is fitted on
         # autosomes only so that chrX aneuploidies do not shift the autosomes
         data = GAMCorrection("$dir/log2r.txt","$$self{features}","$$job{depth}","$dir/breakpoints.txt",0,0,1)
+        data = data[order(data[,1], data[,2], data[,3]),]
         write.table(data, file="$dir/log2r_gam.txt", sep="\t", row.names=F, col.names=T, quote=F)
     ];
-    $self->cmd(qq[zcat $dir/log2r.txt.gz | cut -f4 > $dir/log2r.txt]);
     $self->convex_exe("$dir/gam.r",$cmd);
     unlink("$dir/log2r.txt");
 
@@ -740,7 +891,7 @@ sub call_cnvs
     #   ../localgit/src/CoNVex/man/SWCNVCallCommands.Rd
     $self->swa_calls(dir=>$dir,gam=>"$dir/log2r_gam.txt",sample=>$$job{bname},outfile=>"$dir/cnv-calls.txt");
 
-    $self->cmd(qq[bgzip -f $dir/log2r_gam.txt && tabix -S1 -s1 -b2 -e3 $dir/log2r_gam.txt.gz]);
+    $self->cmd(qq[bgzip -f $dir/log2r_gam.txt && tabix -0 -S1 -s1 -b2 -e3 $dir/log2r_gam.txt.gz]);
     rename($dir,$outdir) or $self->throw("rename $dir $outdir: $!");
 }
 
@@ -799,24 +950,49 @@ sub breakpoints
     rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
 }
 
-# Centromere positions from the UCSC gap table: chr => [beg,end] of the first centromere entry,
-# the chr prefix removed. The same as in CoNVex/R/SWCNV.R
+# Accept three-column intervals, the UCSC gap table, and the UCSC centromeres table.
+# For the gap table, preserve the first centromere per chromosome used by CoNVex.
+# Span all model intervals for a chromosome in the UCSC centromeres table.
 sub read_centromeres
 {
     my ($self) = @_;
-    my %cen = ();
-    open(my $fh,"gzip -cdf $$self{centromeres} |") or $self->throw("gzip -cdf $$self{centromeres}: $!");
+    my $file = $$self{centromeres};
+    $self->throw("Set centromeres to an assembly-matched centromere file\n") unless defined($file) && length($file);
+    my $fh = $self->open_text($file);
+    my %cen;
+    my $line_number = 0;
     while (my $line=<$fh>)
     {
-        if ( $line=~/^#/ ) { next; }
-        chomp($line);
-        my (undef,$chr,$beg,$end,undef,undef,undef,$type) = split(/\t/,$line);
-        if ( !defined $type or $type ne 'centromere' ) { next; }
+        ++$line_number;
+        $line =~ s/^\s+|\s+$//g;
+        next if $line eq '' || $line =~ /^#/;
+        my @fields = $line =~ /,/ ? split(/\s*,\s*/,$line,-1) : split(/\s+/,$line);
+        next if @fields == 3 && lc($fields[0]) =~ /^(?:chr|chrom)$/ &&
+            lc($fields[1]) =~ /^(?:beg|start|chromstart)$/ && lc($fields[2]) =~ /^(?:end|chromend)$/;
+        next if @fields >= 5 && lc($fields[0]) eq 'bin' && lc($fields[1]) eq 'chrom';
+
+        my ($chr,$beg,$end);
+        if ( @fields == 3 ) { ($chr,$beg,$end) = @fields; }
+        elsif ( @fields == 5 && $fields[0] =~ /^\d+$/ ) { ($chr,$beg,$end) = @fields[1..3]; }
+        elsif ( @fields >= 8 && $fields[0] =~ /^\d+$/ )
+        {
+            next if $fields[7] ne 'centromere';
+            ($chr,$beg,$end) = @fields[1..3];
+        }
+        else { $self->throw("Unrecognized centromere format in $file at line $line_number\n"); }
+
         $chr =~ s/^chr//i;
+        $self->throw("Invalid centromere interval in $file at line $line_number\n")
+            unless length($chr) && $beg =~ /^\d+$/ && $end =~ /^\d+$/ && $beg < $end;
         if ( !exists($cen{$chr}) ) { $cen{$chr} = [$beg,$end]; }
+        elsif ( @fields <= 5 )
+        {
+            $cen{$chr}[0] = $beg if $beg < $cen{$chr}[0];
+            $cen{$chr}[1] = $end if $end > $cen{$chr}[1];
+        }
     }
-    close($fh) or $self->throw("close failed: gzip -cdf $$self{centromeres}");
-    if ( !%cen ) { $self->throw("No centromeres found in $$self{centromeres}\n"); }
+    close($fh) or $self->throw("Could not read all of $file\n");
+    $self->throw("No centromeres found in $file\n") unless %cen;
     return \%cen;
 }
 
