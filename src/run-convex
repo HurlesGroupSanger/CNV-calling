@@ -62,6 +62,7 @@ sub new
         # Path to the convex repository cloned as
         #   git clone git@github.com:HurlesGroupSanger/CoNVex.git
         convex   => ']. $$self{convex} .q[',
+        # JVM command for CoNVex classes; do not use the GATK launcher here.
         java     => ']. $$self{java} .q[',
         rscript  => ']. $$self{rscript} .q[',
         samtools => ']. $$self{samtools} .q[',
@@ -563,6 +564,11 @@ sub check_unafold
 sub prepare_feature_sequences
 {
     my ($self,$done,$dir,$melt) = @_;
+    my $java = $$self{java};
+    $self->throw("Set java to a JVM command, e.g. 'java'; GATK/Picard launchers cannot run CoNVex classes\n")
+        if !defined($java) || ref($java) || $java !~ /\S/ ||
+            $java =~ /(?:^|\s)(?:--java-options(?:\s|=)|-jar(?:\s|$))/ ||
+            $java =~ m{(?:^|[/\s])(?:gatk|picard)(?:\.py|\.sh)?(?:\s|$)};
     my $targets = $self->feature_targets();
     my $prefix = $self->ref_chr_prefix();
     open(my $list,'>',"$dir/faidx.txt") or $self->throw("$dir/faidx.txt: $!");
@@ -606,7 +612,10 @@ sub prepare_feature_sequences
     unlink("$dir/extracted.fa") or $self->throw("unlink $dir/extracted.fa: $!");
 
     my $nseq = scalar @$targets;
-    $self->cmd(qq[$$self{java} -Xms1000m -Xmx1000m FastaRevComp -fasta_file $dir/in.fa -max_seq $nseq -split_into 100 && touch $done]);
+    # Runner.pm requires one seed -Xmx and handles heap sizing and OOM retries.
+    $java .= ' -Xmx1000m' unless $java =~ /-Xmx\d+[kmg]?(?=[\s'"]|$)/i;
+    $self->cmd(qq[$java FastaRevComp -fasta_file $dir/in.fa -max_seq $nseq -split_into 100],java_err_file=>"$done.java_log");
+    $self->cmd(qq[touch $done]);
 }
 
 # The melt.pl output lists hybrid-min's sequence pairs, then a four-column numeric table.
