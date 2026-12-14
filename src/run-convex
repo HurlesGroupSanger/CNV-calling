@@ -27,6 +27,7 @@ use base qw(CNVRunner);
 use strict;
 use warnings;
 use Cwd qw(abs_path);
+use Digest::SHA qw(sha256_hex);
 use File::Copy qw(copy);
 use File::Temp qw(tempdir);
 use POSIX ();
@@ -82,13 +83,17 @@ sub new
         baits    => ']. $$self{baits} .q[',
 
         # Existing TSV with columns rowcount, chr, start, end, GC, dG, Tm in bait/depth order.
+        # Existing features already contain normalized dG; probe_len and UNAFold are not needed.
         # Leave features unset to create features.txt in the output directory.
         features  => undef,
 
-        # To generate features, set the probe length in bp and choose either a working melt.pl
-        # or a container runtime (e.g. 'apptainer') for the UNAFold image shipped with CoNVex.
+        # To generate features, choose either a working melt.pl or a container runtime
+        # (e.g. 'apptainer') for the UNAFold image shipped with CoNVex.
         unafold   => undef,
         unafold_runtime => undef,
+
+        # Physical probe length in bp, if known, otherwise determine heuristically
+        # from the autosomal/chrX baits
         probe_len => undef,
 
         # Assembly-matched centromeres, plain or gzip, with 0-based half-open coordinates.
@@ -161,11 +166,6 @@ sub parse_args
 
     if ( !defined $$self{swa} ) { $$self{swa} = "$$self{convex}/exec/swa"; }
     if ( !-x $$self{swa} ) { $self->throw("The swa executable not found, run `make` in $$self{convex}/exec: $$self{swa}\n"); }
-
-    my @jar = glob("$$self{convex}/inst/java/lib/*.jar");
-    if ( !@jar ) { $self->throw("No CoNVex jar files found: $$self{convex}/java/lib/*.jar\n"); }
-    if ( exists($ENV{CLASSPATH}) ) { $ENV{CLASSPATH} .= ':'; }
-    $ENV{CLASSPATH} .= join(':',@jar);
 
     # baits regions are required not to have the `chr` prefix
     $$self{regions} = "$$self{outdir}/regions.txt";
@@ -367,8 +367,7 @@ sub generate_features
         $self->validate_features($$self{features});
         return;
     }
-    $self->throw("Set probe_len to the capture kit's probe length in bp to generate features\n")
-        unless defined($$self{probe_len}) && $$self{probe_len} =~ /^[1-9]\d*$/ && $$self{probe_len} <= 2147483647;
+    my ($probe_len,$probe_source) = $self->resolve_probe_len();
     my $melt = $$self{unafold};
     $self->throw("Set unafold to a working melt.pl or set unafold_runtime to Apptainer or Singularity\n")
         unless defined($melt) || defined($$self{unafold_runtime});
@@ -381,7 +380,40 @@ sub generate_features
     my $dir = "$$self{outdir}/features-work";
     $self->cmd("mkdir -p $dir");
     $dir = abs_path($dir);
-    $$self{features} = $outfile;
+
+    # FastaRevComp is only needed when generating features, not when using an existing table.
+    my @jar = glob("$$self{convex}/inst/java/lib/*.jar");
+    $self->throw("No CoNVex jar files found: $$self{convex}/inst/java/lib/*.jar\n") unless @jar;
+    local $ENV{CLASSPATH} = join(':',grep { defined($_) && length($_) } ($ENV{CLASSPATH},@jar));
+
+    # Sequence jobs may be reused across restarts only for the same ordered regions/reference.
+    # This also records the effective length, including values inferred outside the config file.
+    my $targets = $self->feature_targets();
+    my $reference = abs_path($$self{fa_ref});
+    $self->throw("Cannot read reference: $$self{fa_ref}\n") unless defined($reference) && -r $reference;
+    my @ref_stat = stat($reference);
+    my $settings = join("\n",'normalization=max(1,floor(length/probe_len));round=java-0.1',
+        "probe_len=$probe_len","probe_source=$probe_source",
+        'regions_sha256='.sha256_hex(join('',map { join("\t",@$_)."\n" } @$targets)),
+        "reference=$reference","reference_size=$ref_stat[7]","reference_mtime=$ref_stat[9]")."\n";
+    my $settings_file = "$dir/normalization.txt";
+    if ( -e $settings_file )
+    {
+        open(my $fh,'<',$settings_file) or $self->throw("$settings_file: $!");
+        my $previous = do { local $/; <$fh> };
+        close($fh) or $self->throw("close failed: $settings_file");
+        $self->throw("Feature-generation settings changed in $dir; use a fresh output directory\n")
+            unless $previous eq $settings;
+    }
+    else
+    {
+        $self->throw("Untracked feature work found in $dir; use a fresh output directory\n")
+            if -e "$dir/input.done" || glob("$dir/out.*.txt");
+        open(my $fh,'>',"$settings_file.part") or $self->throw("$settings_file.part: $!");
+        print $fh $settings;
+        close($fh) or $self->throw("close failed: $settings_file.part");
+        rename("$settings_file.part",$settings_file) or $self->throw("rename $settings_file: $!");
+    }
 
     $self->spawn('prepare_feature_sequences',"$dir/input.done",$dir,$melt);
     $self->wait;
@@ -402,15 +434,30 @@ sub generate_features
     $self->wait;
     $self->reset_limits(%limits);
 
-    my $n = scalar @chunks;
-    my $cmd = qq[$$self{java} Hybridization -unafold_file_prefix $dir/out.] .
-        qq[ -regions_file $dir/regions.txt -input_fasta_file $dir/in.fa -file_count $n -probe_length $$self{probe_len}] .
-        qq[ && touch $dir/hybridization.done];
-    $self->spawn('run_cmd',"$dir/hybridization.done",$cmd);
+    # Parse raw UNAFold values here so short targets work with unmodified CoNVex jars.
+    $self->spawn('generate_features_add_gc',$outfile,$dir,$probe_len,scalar @chunks);
     $self->wait;
+    $$self{features} = $outfile;
+}
 
-    $self->spawn('generate_features_add_gc',$outfile,$dir);
-    $self->wait;
+# Interval lengths can estimate a normalization scale, but targets need not be physical probes.
+sub resolve_probe_len
+{
+    my ($self) = @_;
+    if ( defined($$self{probe_len}) )
+    {
+        $self->throw("probe_len must be a finite positive integer\n")
+            unless !ref($$self{probe_len}) && $$self{probe_len} =~ /^[1-9]\d*$/ && POSIX::isfinite(0+$$self{probe_len});
+        return (0+$$self{probe_len},'configured');
+    }
+    my $targets = $self->feature_targets();
+    my %lengths;
+    ++$lengths{$$_[3]-$$_[2]} for @$targets;
+    my ($length) = sort { $lengths{$b}<=>$lengths{$a} || $a<=>$b } keys %lengths;
+    warn sprintf("Estimated probe_len=%d bp from modal bait interval length (%d/%d targets, %.2f%%; shortest mode in a tie). " .
+        "Target/merged lengths may differ from physical probe lengths; set probe_len explicitly to override.\n",
+        $length,$lengths{$length},scalar @$targets,100*$lengths{$length}/@$targets);
+    return (0+$length,'estimated-modal-bait-length');
 }
 
 # The GAM uses row numbers in the depth profile, which also retains chrY.
@@ -522,8 +569,6 @@ sub prepare_feature_sequences
     for my $target (@$targets)
     {
         my (undef,$chr,$beg,$end) = @$target;
-        $self->throw("Bait $chr:$beg-$end is shorter than probe_len; CoNVex cannot normalize its dG\n")
-            if $end-$beg < $$self{probe_len};
         print $list "$prefix$chr:",$beg+1,"-$end\n";
     }
     close($list) or $self->throw("Could not write $dir/faidx.txt: $!");
@@ -564,10 +609,52 @@ sub prepare_feature_sequences
     $self->cmd(qq[$$self{java} -Xms1000m -Xmx1000m FastaRevComp -fasta_file $dir/in.fa -max_seq $nseq -split_into 100 && touch $done]);
 }
 
+# The melt.pl output lists hybrid-min's sequence pairs, then a four-column numeric table.
+# Match values by coordinates, not chunk or feature row order.
+sub read_unafold_features
+{
+    my ($self,$dir,$nchunks) = @_;
+    my %values;
+    for my $idx (1..$nchunks)
+    {
+        my $file = "$dir/out.$idx.txt";
+        open(my $fh,'<',$file) or $self->throw("$file: $!");
+        my (@names,@rows,$in_table);
+        while (my $line=<$fh>)
+        {
+            $line =~ s/^\s+|\s+$//g;
+            if ( $line =~ /^Calculating for (\S+)-rna and (\S+?), t =/ )
+            {
+                my ($rna,$dna) = ($1,$2);
+                s/^chr//i for ($rna,$dna);
+                $self->throw("Mismatched UNAFold sequence pair in $file: $line\n") unless $rna eq $dna;
+                push @names,$rna;
+                next;
+            }
+            if ( $line eq "dG\tdH\tdS\tTm" ) { $in_table = 1; next; }
+            next unless $in_table;
+            next if $line eq '' || $line =~ /^-+$/;
+            my @row = split(/\s+/,$line);
+            $self->throw("Invalid UNAFold thermodynamic values in $file: $line\n")
+                unless @row == 4 && !grep { !looks_like_number($_) || !POSIX::isfinite(0+$_) } @row;
+            push @rows,[$row[0],$row[3]];
+        }
+        close($fh) or $self->throw("close failed: $file");
+        $self->throw("Expected one UNAFold result per sequence pair in $file\n")
+            unless @names && @names == @rows;
+        for my $i (0..$#names)
+        {
+            $self->throw("Duplicate UNAFold result for $names[$i] in $file\n") if exists($values{$names[$i]});
+            $values{$names[$i]} = $rows[$i];
+        }
+    }
+    return \%values;
+}
+
 sub generate_features_add_gc
 {
-    my ($self,$outfile,$dir) = @_;
-    open(my $in,'<',"$dir/regions_dGTm.txt") or $self->throw("$dir/regions_dGTm.txt: $!");
+    my ($self,$outfile,$dir,$probe_len,$nchunks) = @_;
+    my $values = $self->read_unafold_features($dir,$nchunks);
     open(my $gc_file,'<',"$dir/gc.txt") or $self->throw("$dir/gc.txt: $!");
     open(my $out,'>',"$outfile.part") or $self->throw("$outfile.part: $!");
     print $out join("\t",qw(rowcount chr start end GC dG Tm))."\n";
@@ -575,15 +662,17 @@ sub generate_features_add_gc
     {
         chomp($line);
         my (undef,$chr,$beg,$end) = split(/\t/,$line);
-        my $hybridization = <$in> // '';
-        chomp($hybridization);
-        my ($hyb_chr,$hyb_beg,$hyb_end,@values) = split(/\t/,$hybridization,-1);
-        $self->throw("Expected dG and Tm for $chr:$beg-$end in $dir/regions_dGTm.txt\n")
-            unless @values == 2 && join("\t",$chr,$beg,$end) eq join("\t",$hyb_chr,$hyb_beg,$hyb_end);
-        print $out join("\t",$line,@values)."\n";
+        my $key = "$chr:$beg-$end";
+        my $value = delete $$values{$key};
+        $self->throw("Expected dG and Tm for $key in UNAFold results\n") unless defined($value);
+        my $nprobes = int(($end-$beg)/$probe_len);
+        $nprobes = 1 if $nprobes < 1;
+        # Match Hybridization.java's Math.round(x*10)/10, including negative half-ties.
+        my $dg = POSIX::floor($$value[0]/$nprobes*10+0.5)/10;
+        print $out join("\t",$line,$dg,$$value[1])."\n";
     }
-    $self->throw("Extra dG and Tm rows in $dir/regions_dGTm.txt\n") if defined(<$in>);
-    close($_) or $self->throw("Could not close feature tables in $dir: $!") for ($in,$gc_file,$out);
+    $self->throw("Extra UNAFold results without matching targets\n") if keys %$values;
+    close($_) or $self->throw("Could not close feature tables in $dir: $!") for ($gc_file,$out);
     $self->validate_features("$outfile.part");
     rename("$outfile.part",$outfile) or $self->throw("rename $outfile.part $outfile: $!");
 }
