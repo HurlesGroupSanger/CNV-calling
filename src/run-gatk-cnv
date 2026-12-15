@@ -200,6 +200,16 @@ sub check_run
     my @version = $self->cmd("$$self{gatk} --version 2>&1");
     my ($version) = join('',@version) =~ /(?<!\d)(4\.\d+\.\d+\.\d+)(?!\d)/;
     if ( !defined($version) ) { $self->throw("Expected GATK 4; could not identify its version"); }
+
+    # The gCNV tools run Python code through the `python` executable on PATH, which must provide
+    # GATK's gcnvkernel package. Check now rather than fail after preprocessing and read counting.
+    # Jobs inherit the environment of the launching shell, so this also covers the compute nodes.
+    if ( system(q[python -c 'import gcnvkernel' >/dev/null 2>&1]) != 0 )
+    {
+        $self->throw("No `python` with GATK's gcnvkernel package on PATH, required by the gCNV tools.\n" .
+            "Activate the GATK conda environment created from gatkcondaenv.yml of the same GATK release,\n" .
+            "then check with: python -c 'import gcnvkernel'\n");
+    }
     my %settings = map { $_=>$$self{$_} } qw(gatk picard bcftools rscript fa_ref baits batches nbatch min_batch padding scatter_intervals min_qs bed_annots exclude_intervals ploidy_priors mappability_track segmental_duplication_track tool_options run_PCA bed_pca);
     my @files = ($$self{bam_sample_sex},$$self{baits});
     for my $key (qw(bed_annots exclude_intervals ploidy_priors mappability_track segmental_duplication_track bed_pca))
