@@ -220,11 +220,20 @@ sub check_run
     }
     my @stat = stat($$self{fa_ref});
     $digest->add(join("\t",abs_path($$self{fa_ref}),$stat[7],$stat[9]));
+    my %names;
     for my $line (split(/\n/,$self->read_text($$self{bam_sample_sex})))
     {
         next if $line =~ /^\s*(?:#|$)/;
         $line =~ s/^\s+//;
         my ($bam) = split(/\s+/,$line);
+        my $counts = $self->precomputed_counts($self->unique_name(\%names,$bam));
+        if ( !-e $bam && defined($counts) )
+        {
+            # The alignment is not needed, its read counts are linked from depth_dir
+            my @stat = stat($counts);
+            $digest->add(join("\t",$bam,abs_path($counts),$stat[7],$stat[9])."\n");
+            next;
+        }
         if ( !-e $bam && defined($$self{iget}) ) { $digest->add("$bam\n"); next; }
         my @stat = stat($bam);
         if ( !@stat ) { $self->throw("Cannot stat alignment: $bam"); }
@@ -464,6 +473,15 @@ sub collect_counts
     rename("$outfile.part",$outfile) or $self->throw("rename $outfile: $!");
 }
 
+# Read counts pre-computed by run-cnv-depth for this alignment basename, undef if not available.
+# The alignment itself is then not needed; link_depth checks that the alignment path matches.
+sub precomputed_counts
+{
+    my ($self,$bname) = @_;
+    if ( !defined($$self{depth_dir}) ) { return undef; }
+    my $file = "$$self{depth_dir}/gatk/read-counts/$bname.counts.tsv.gz";
+    return -e $file ? $file : undef;
+}
 sub unique_name
 {
     my ($self,$names,$fname) = @_;
@@ -510,8 +528,8 @@ sub read_jobs
         push @v,'U' if @v==2;
         if ( @v!=3 || $v[1]!~/^[A-Za-z0-9][A-Za-z0-9_.-]*$/ || $v[2]!~/^[MFU]$/ ) { $self->throw("Expected BAM/CRAM, unique sample ID, optional sex M/F/U: $line"); }
         if ( $samples{$v[1]}++ ) { $self->throw("Duplicate sample ID: $v[1]"); }
-        if ( !-r $v[0] && !defined($$self{iget}) ) { $self->throw("Cannot read alignment: $v[0]"); }
         my $name = $self->unique_name(\%names,$v[0]);
+        if ( !-r $v[0] && !defined($$self{iget}) && !defined($self->precomputed_counts($name)) ) { $self->throw("Cannot read alignment: $v[0]"); }
         push @jobs,{aln=>$v[0],sample=>$v[1],sex=>$v[2],bname=>$name,bedcov=>"$$self{outdir}/read-counts/$name.counts.tsv.gz"};
     }
     close($fh) or $self->throw($!);
