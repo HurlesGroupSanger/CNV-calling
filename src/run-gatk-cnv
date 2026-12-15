@@ -178,7 +178,13 @@ sub run_python
 {
     my ($self,$cmd,$label) = @_;
     my $cache = abs_path($$self{outdir})."/python-cache/$label";
-    $self->cmd("mkdir -p $cache");
+    # GATK writes its Python scripts to java.io.tmpdir and runs them from there, and Python puts the
+    # script's directory first on sys.path. With the default /tmp, any stray directory there named
+    # like a package (e.g. /tmp/numba, left by another user) shadows the real one and breaks
+    # gcnvkernel. Use a fresh private directory instead, unless the user set --tmp-dir explicitly.
+    my $tmp = "$cache/tmp";
+    $self->cmd("rm -rf $tmp; mkdir -p $tmp");
+    $cmd .= " --tmp-dir $tmp" unless $cmd =~ /(?:^|\s)--tmp-dir(?:\s|=)/;
     local $ENV{THEANO_FLAGS} = join(',',grep {length} ($ENV{THEANO_FLAGS} || '',"base_compiledir=$cache"));
     local $ENV{PYTENSOR_FLAGS} = join(',',grep {length} ($ENV{PYTENSOR_FLAGS} || '',"base_compiledir=$cache"));
     $self->cmd($cmd,java_err_file=>"$cache.java_log",java_heap_fraction=>($$self{python_java_heap_fraction} // 0.25));
