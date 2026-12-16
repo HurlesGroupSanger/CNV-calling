@@ -185,6 +185,10 @@ sub run_python
     my $tmp = "$cache/tmp";
     $self->cmd("rm -rf $tmp; mkdir -p $tmp");
     $cmd .= " --tmp-dir $tmp" unless $cmd =~ /(?:^|\s)--tmp-dir(?:\s|=)/;
+    # --tmp-dir alone is not enough: GATK still writes the Python script to /tmp, because Java fixes
+    # its temp directory the first time a temp file is made, which happens (native library
+    # extraction) before GATK applies --tmp-dir. Setting java.io.tmpdir at JVM startup does work.
+    local $ENV{JAVA_TOOL_OPTIONS} = join(' ',grep {length} ($ENV{JAVA_TOOL_OPTIONS} || '',"-Djava.io.tmpdir=$tmp"));
     local $ENV{THEANO_FLAGS} = join(',',grep {length} ($ENV{THEANO_FLAGS} || '',"base_compiledir=$cache"));
     local $ENV{PYTENSOR_FLAGS} = join(',',grep {length} ($ENV{PYTENSOR_FLAGS} || '',"base_compiledir=$cache"));
     $self->cmd($cmd,java_err_file=>"$cache.java_log",java_heap_fraction=>($$self{python_java_heap_fraction} // 0.25));
